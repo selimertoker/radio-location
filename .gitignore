@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+layout.json
+layout.json.tmp
+*.iq
+captures/

@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""
+locator.py - web GUI for radio-location.
+
+Runs the two-RTL-SDR phase measurement (dual_sdr_phase.py), works out your
+position and heading from the transmitters you place on the map (solver.py)
+and serves the map at http://localhost:8080.
+
+Sources
+    (default)              live, two RTL-SDR dongles
+    --files 0.iq 1.iq      replay rtl_sdr recordings in real time (looping)
+    --demo                 no radio at all: a simulated person walks around
+                           your layout (try calibration and the GUI anywhere)
+
+All receiver options of dual_sdr_phase.py work here too (--gain, --offsets,
+--sync-baud, ...). The map, names and calibration are saved in layout.json.
+
+Examples
+    python locator.py --demo
+    python locator.py --gain 29.7
+    python locator.py --files captures/0.iq captures/1.iq
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import queue
+import random
+import threading
+import time
+import traceback
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import numpy as np
+
+import dual_sdr_phase as dsp
+from solver import (Calibration, Measurement, PoseSolver, calibrate, predict,
+                    relative_angles, bearing_of)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WEB = os.path.join(HERE, "web")
+SLOT_TOL_KHZ = 15.0
+
+
+def default_layout():
+    w, h = 8.0, 6.0
+    return {
+        "room": {"width": w, "height": h},
+        "settings": {
+            "antenna_spacing_cm": 14.0,
+            "sync_mhz": 869.830,
+            "average_seconds": 3.0,
+            "trace_seconds": 20.0,
+            "heading_locked": False,
+            "locked_heading_deg": 0.0,
+            "level_sigma_db": 6.0,
+            "calibration_seconds": 3.0,
+        },
+        "objects": [
+            {"id": "me", "type": "laptop", "name": "me", "x": w / 2, "y": h / 2},
+            {"id": "tx1", "type": "transmitter", "name": "transmitter 1",
+             "x": 0.5, "y": h - 0.5, "freq_mhz": 869.730},
+            {"id": "tx2", "type": "transmitter", "name": "transmitter 2",
+             "x": w - 0.5, "y": h - 0.5, "freq_mhz": 869.905},
+            {"id": "tx3", "type": "transmitter", "name": "transmitter 3",
+             "x": w / 2, "y": 0.5, "freq_mhz": 869.955},
+            {"id": "door1", "type": "marker", "name": "door 1", "x": 0.0, "y": h / 2},
+        ],
+        "calibration": None,
+    }
+
+
+def _json_default(o):
+    if isinstance(o, np.generic):
+        return o.item()
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    raise TypeError(f"{type(o).__name__} is not JSON serializable")
+
+
+def to_json(data):
+    return json.dumps(data, default=_json_default)
+
+
+def circ_mean_deg(values, weights=None):
+    z = np.exp(1j * np.radians(values))
+    m = np.average(z, weights=weights)
+    r = min(abs(m), 1.0)
+    return float(np.degrees(np.angle(m))), float(np.degrees(np.sqrt(-2 * np.log(r)))) if r > 0 else 180.0
+
+
+# --------------------------------------------------------------------------
+# Demo source: simulated measurements from the current layout
+# --------------------------------------------------------------------------
+class DemoSource:
+    """Generates receiver reports for a simulated person. Standing still at
+    the 'me' marker facing north until walking is switched on (so you can
+    try calibration), then walking a loop through the room."""
+
+    TRUE_CAL = Calibration(41.0, 3.0, True, valid=True)
+
+    def __init__(self, app, period=0.25):
+        self.app, self.period = app, period
+        self.walking = False
+        self.truth = None
+        self.walk_t = 0.0
+        self.bias = {}
+
+    def run(self, stop):
+        self.app.set_status("Demo: simulated measurements")
+        t = 0.0
+        while not stop.is_set():
+            time.sleep(self.period)
+            t += self.period
+            self.app.handle_report(self.make_report(t))
+
+    def make_report(self, t):
+        lay = self.app.get_layout()
+        room, st = lay["room"], lay["settings"]
+        objs = lay["objects"]
+        me = next(o for o in objs if o["type"] == "laptop")
+        if self.walking:
+            self.walk_t += self.period
+            w, h, u = room["width"], room["height"], self.walk_t
+            x = w / 2 + 0.33 * w * math.cos(u / 7)
+            y = h / 2 + 0.30 * h * math.sin(u / 4.5)
+            vx = -0.33 * w / 7 * math.sin(u / 7)
+            vy = 0.30 * h / 4.5 * math.cos(u / 4.5)
+            hd = 0.0 if st["heading_locked"] else bearing_of(vx, vy)
+            if st["heading_locked"]:
+                hd = st["locked_heading_deg"]
+        else:
+            x, y, hd = me["x"], me["y"], 0.0
+        self.truth = {"x": x, "y": y, "heading": hd}
+        spacing = st["antenna_spacing_cm"] / 100
+        targets = []
+        for o in objs:
+            if o["type"] != "transmitter":
+                continue
+            f = o["freq_mhz"] * 1e6
+            m = Measurement(o["id"], o["x"], o["y"], f, 0.0)
+            ph = math.degrees(float(predict(x, y, hd, [m], spacing, self.TRUE_CAL)[0]))
+            ph += random.gauss(0, 3.0)
+            ph = (ph + 180) % 360 - 180
+            b = self.bias.setdefault(o["id"], random.gauss(0, 3))
+            r = max(math.hypot(o["x"] - x, o["y"] - y), 0.2)
+            targets.append({"offset_khz": round((o["freq_mhz"] - st["sync_mhz"]) * 1000),
+                            "seen": 8, "of": 8, "present": True, "freq": f,
+                            "level_db": 62 - 20 * math.log10(r) + b + random.gauss(0, 2),
+                            "dphi_deg": ph, "std_deg": 3.0, "ghost": False})
+        return {"t": t, "blocks": 8, "dropped": 0, "realigns": 0, "sync_ok": True,
+                "clipping": False, "targets": targets,
+                "sync": {"freq": st["sync_mhz"] * 1e6, "level_db": 75.0,
+                         "lo_offset_hz": 0.0, "delay_samples": 0.0}}
+
+
+# --------------------------------------------------------------------------
+# Application state
+# --------------------------------------------------------------------------
+class App:
+    def __init__(self, layout_path, mode):
+        self.lock = threading.RLock()
+        self.layout_path = layout_path
+        self.mode = mode
+        self.layout = self._load()
+        self.solver = PoseSolver()
+        self.reports = deque()            # (wall time, summary)
+        self.estimates = deque()          # instant estimates
+        self.live = {}
+        self.status = "Starting"
+        self.clients = []
+        self.demo = None
+
+    # -- layout -------------------------------------------------------------
+    def _load(self):
+        lay = default_layout()
+        if os.path.exists(self.layout_path):
+            try:
+                with open(self.layout_path) as f:
+                    saved = json.load(f)
+                lay.update({k: v for k, v in saved.items() if k != "settings"})
+                lay["settings"].update(saved.get("settings", {}))
+            except Exception as exc:
+                print(f"Could not read {self.layout_path}: {exc}; using defaults")
+        if not any(o["type"] == "laptop" for o in lay["objects"]):
+            lay["objects"].insert(0, default_layout()["objects"][0])
+        return lay
+
+    def _save(self):
+        tmp = self.layout_path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(json.dumps(json.loads(to_json(self.layout)), indent=2))
+        os.replace(tmp, self.layout_path)
+
+    def get_layout(self):
+        with self.lock:
+            return json.loads(to_json(self.layout))
+
+    def set_layout(self, new, origin=None):
+        with self.lock:
+            old_me = next(o for o in self.layout["objects"] if o["type"] == "laptop")
+            cal = self.layout.get("calibration")
+            new["calibration"] = cal                     # only /api/calibrate changes it
+            self.layout = new
+            me = next((o for o in new["objects"] if o["type"] == "laptop"), None)
+            if me is None:
+                new["objects"].insert(0, dict(old_me))
+            elif (me["x"], me["y"]) != (old_me["x"], old_me["y"]):
+                self.solver.reset()                      # re-anchor on the new spot
+            self._save()
+        self.broadcast("layout", {"layout": self.get_layout(), "origin": origin})
+
+    def calibration(self):
+        return Calibration.from_dict(self.layout.get("calibration"))
+
+    # -- measurements ---------------------------------------------------------
+    def set_status(self, text):
+        with self.lock:
+            self.status = text
+        print(text)
+
+    def _matches(self, summary):
+        """[(transmitter object, target dict)] for targets on the map."""
+        st = self.layout["settings"]
+        out = []
+        for o in self.layout["objects"]:
+            if o["type"] != "transmitter":
+                continue
+            slot = (o["freq_mhz"] - st["sync_mhz"]) * 1000
+            best = min(summary.get("targets", []), key=lambda t: abs(t["offset_khz"] - slot),
+                       default=None)
+            if best is not None and abs(best["offset_khz"] - slot) <= SLOT_TOL_KHZ:
+                out.append((o, best))
+            else:
+                out.append((o, None))
+        return out
+
+    def _measurements(self, summaries):
+        """Measurements averaged over one or more reports."""
+        per = {}
+        for s in summaries:
+            for o, tg in self._matches(s):
+                if tg and tg.get("present"):
+                    per.setdefault(o["id"], (o, []))[1].append(tg)
+        meas = []
+        for oid, (o, tgs) in per.items():
+            ph = [t["dphi_deg"] for t in tgs]
+            w = [1 / max(t["std_deg"], 1.0) ** 2 for t in tgs]
+            mean, spread = circ_mean_deg(ph, w)
+            std = max(spread, min(t["std_deg"] for t in tgs) / math.sqrt(len(tgs)))
+            meas.append(Measurement(oid, o["x"], o["y"], float(np.mean([t["freq"] for t in tgs])),
+                                    mean, std, float(np.mean([t["level_db"] for t in tgs]))))
+        return meas
+
+    def handle_report(self, summary):
+        try:
+            self._handle_report(summary)
+        except Exception:
+            traceback.print_exc()
+
+    def _handle_report(self, summary):
+        now = time.time()
+        with self.lock:
+            st = self.layout["settings"]
+            self.reports.append((now, summary))
+            while self.reports and now - self.reports[0][0] > 15:
+                self.reports.popleft()
+            cal = self.calibration()
+            spacing = st["antenna_spacing_cm"] / 100
+            meas = self._measurements([summary])
+            room = self.layout["room"]
+            bounds = (-0.5, room["width"] + 0.5, -0.5, room["height"] + 0.5)
+            me = next(o for o in self.layout["objects"] if o["type"] == "laptop")
+            est = None
+            if len(meas) >= 2:
+                est = self.solver.solve(
+                    meas, bounds, spacing, cal, now, prior_xy=(me["x"], me["y"]),
+                    level_sigma=st["level_sigma_db"],
+                    fixed_heading=st["locked_heading_deg"] if st["heading_locked"] else None)
+            if est:
+                self.estimates.append(est)
+            while self.estimates and now - self.estimates[0]["t"] > st["trace_seconds"]:
+                self.estimates.popleft()
+
+            recent = [e for e in self.estimates if now - e["t"] <= st["average_seconds"]]
+            avg = None
+            if recent:
+                hd, _ = circ_mean_deg([e["heading"] for e in recent])
+                avg = {"x": float(np.mean([e["x"] for e in recent])),
+                       "y": float(np.mean([e["y"] for e in recent])),
+                       "heading": hd % 360, "n": len(recent),
+                       "alternatives": recent[-1]["alternatives"]}
+
+            rows = []
+            for o, tg in self._matches(summary):
+                row = {"id": o["id"], "name": o["name"], "nominal_mhz": o["freq_mhz"],
+                       "slot_khz": round((o["freq_mhz"] - st["sync_mhz"]) * 1000),
+                       "present": bool(tg and tg.get("present"))}
+                if row["present"]:
+                    front, back, clipped = relative_angles(tg["dphi_deg"], tg["freq"], spacing, cal)
+                    row.update(freq=tg["freq"], level_db=tg["level_db"], dphi_deg=tg["dphi_deg"],
+                               std_deg=tg["std_deg"], ghost=tg.get("ghost", False),
+                               rel_front=front, rel_back=back, rel_clipped=clipped)
+                    if est and o["id"] in est["residuals_deg"]:
+                        row["residual_deg"] = est["residuals_deg"][o["id"]]
+                elif tg:
+                    row.update(seen=tg.get("seen"), of=tg.get("of"))
+                rows.append(row)
+
+            self.live = {
+                "mode": self.mode, "status": self.status, "time": now,
+                "sync_ok": summary.get("sync_ok", False), "sync": summary.get("sync"),
+                "clipping": summary.get("clipping", False), "targets": rows,
+                "estimate": est, "average": avg,
+                "traces": [{"x": e["x"], "y": e["y"], "heading": e["heading"],
+                            "age": now - e["t"]} for e in self.estimates],
+                "calibrated": cal.valid,
+                "demo": ({"walking": self.demo.walking, "truth": self.demo.truth}
+                         if self.demo else None),
+            }
+        self.broadcast("state", self.live)
+
+    # -- calibration ------------------------------------------------------------
+    def calibrate(self):
+        with self.lock:
+            st = self.layout["settings"]
+            now = time.time()
+            recent = [s for t, s in self.reports if now - t <= st["calibration_seconds"]]
+            meas = self._measurements(recent)
+            if not meas:
+                raise ValueError("No transmitters on the map are being received.")
+            me = next(o for o in self.layout["objects"] if o["type"] == "laptop")
+            cal = calibrate(me["x"], me["y"], meas, st["antenna_spacing_cm"] / 100)
+            cal.time = time.strftime("%Y-%m-%d %H:%M:%S")
+            names = {o["id"]: o["name"] for o in self.layout["objects"]}
+            self.layout["calibration"] = cal.to_dict()
+            self._save()
+            self.solver.reset()
+            self.estimates.clear()
+            result = dict(cal.to_dict(), names=names, n_reports=len(recent), n_tx=len(meas))
+        self.broadcast("layout", {"layout": self.get_layout(), "origin": None})
+        return result
+
+    def clear(self):
+        with self.lock:
+            self.estimates.clear()
+            self.solver.reset()
+
+    # -- clients ----------------------------------------------------------------
+    def snapshot(self):
+        with self.lock:
+            return {"layout": self.get_layout(), "live": self.live, "mode": self.mode,
+                    "status": self.status}
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=50)
+        with self.lock:
+            self.clients.append(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self.lock:
+            if q in self.clients:
+                self.clients.remove(q)
+
+    def broadcast(self, event, data):
+        msg = f"event: {event}\ndata: {to_json(data)}\n\n".encode()
+        with self.lock:
+            clients = list(self.clients)
+        for q in clients:
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                pass                                     # slow client: skip a frame
+
+
+# --------------------------------------------------------------------------
+# HTTP
+# --------------------------------------------------------------------------
+STATIC = {"/": "index.html", "/index.html": "index.html",
+          "/app.js": "app.js", "/style.css": "style.css"}
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+         ".css": "text/css; charset=utf-8"}
+
+
+def make_handler(app):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body, ctype="application/json"):
+            data = body if isinstance(body, bytes) else to_json(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _body(self):
+            n = int(self.headers.get("Content-Length", 0))
+            return json.loads(self.rfile.read(n) or b"{}")
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path in STATIC:
+                fn = os.path.join(WEB, STATIC[path])
+                with open(fn, "rb") as f:
+                    self._send(200, f.read(), TYPES[os.path.splitext(fn)[1]])
+            elif path == "/api/state":
+                self._send(200, app.snapshot())
+            elif path == "/events":
+                self._events()
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            path = self.path.split("?")[0]
+            try:
+                body = self._body()
+                if path == "/api/layout":
+                    app.set_layout(body["layout"], body.get("client"))
+                    self._send(200, {"ok": True})
+                elif path == "/api/calibrate":
+                    self._send(200, {"ok": True, "calibration": app.calibrate()})
+                elif path == "/api/clear":
+                    app.clear()
+                    self._send(200, {"ok": True})
+                elif path == "/api/demo" and app.demo:
+                    app.demo.walking = bool(body.get("walking"))
+                    self._send(200, {"ok": True})
+                else:
+                    self._send(404, {"error": "not found"})
+            except ValueError as exc:
+                self._send(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                traceback.print_exc()
+                self._send(500, {"ok": False, "error": str(exc)})
+
+        def _events(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            q = app.subscribe()
+            try:
+                self.wfile.write(b"retry: 2000\n\n")
+                while True:
+                    try:
+                        msg = q.get(timeout=15)
+                    except queue.Empty:
+                        msg = b": ping\n\n"
+                    self.wfile.write(msg)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                app.unsubscribe(q)
+                self.close_connection = True
+
+    return Handler
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+def main():
+    p = dsp.build_parser()
+    p.description = __doc__
+    p.add_argument("--demo", action="store_true",
+                   help="no radio: simulated person walking around your layout")
+    p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--host", default="127.0.0.1",
+                   help="0.0.0.0 to allow other devices on your network")
+    p.add_argument("--layout", default=os.path.join(HERE, "layout.json"),
+                   help="file that stores the map, names and calibration")
+    p.set_defaults(avg=8)          # ~4 position updates per second
+    args = p.parse_args()
+
+    mode = "demo" if args.demo else "files" if args.files else \
+        "simulate" if args.simulate else "live"
+    app = App(args.layout, mode)
+    stop = threading.Event()
+
+    if args.demo:
+        app.demo = DemoSource(app)
+        worker = threading.Thread(target=app.demo.run, args=(stop,), daemon=True)
+    else:
+        fc, fs = args.fc * 1e6, args.fs * 1e6
+        offsets_hz = [o * 1e3 for o in args.offsets]
+        sync_hint = args.sync * 1e6 - fc if args.sync else None
+
+        def measure():
+            try:
+                a, b = dsp.make_sources(args, realtime_files=True, loop_files=True)
+                dsp.run(dsp.Aligner(a, b, fs), fs, fc, args, offsets_hz, sync_hint,
+                        on_report=app.handle_report, stop=stop, on_status=app.set_status)
+            except Exception as exc:
+                traceback.print_exc()
+                app.set_status(f"Receiver error: {exc}")
+        worker = threading.Thread(target=measure, daemon=True)
+    worker.start()
+
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(app))
+    server.daemon_threads = True
+    url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:{args.port}"
+    print(f"radio-location GUI ({mode}) at {url}  - Ctrl-C to quit")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

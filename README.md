@@ -1,2 +1,105 @@
 # radio-location
-Find your location using 2 SDRs and known transmitters
+
+Find your position and heading indoors with two RTL-SDR dongles and a few cheap
+CC1101 transmitters at known places.
+
+The two dongles' antennas sit on your laptop. Every transmitter's signal arrives
+at the two antennas with a slightly different phase, which depends on where the
+transmitter is relative to you. A **sync transmitter** between the antennas
+corrects for the dongles' independent clocks. With three or more transmitters
+on the map, the GUI works out where you are and which way you face.
+
+![GUI](docs/gui.png)
+
+## Hardware
+
+| Part | Notes |
+|---|---|
+| 2 × RTL-SDR | e.g. RTL-SDR Blog V3/V4. Fixed gain, **never `-g 0`** (auto) |
+| 2 antennas on the laptop | **≤ 17 cm apart** (half a wavelength at 869 MHz), else directions become ambiguous |
+| 1 × CC1101 + ESP32/Arduino as **sync** | midway between the two antennas |
+| 3 × CC1101 + ESP32/Arduino as **targets** | at fixed places in the room |
+
+Firmware: [`firmware/cc1101_beacon`](firmware/cc1101_beacon) (ESP32) and
+[`firmware/cc1101_beacon_avr`](firmware/cc1101_beacon_avr) (Uno / Nano / Mini / Pro Mini,
+wiring and 3.3 V level-shifting notes inside). Set `ROLE_SYNC` and `TX_FREQ_HZ` per board.
+
+Frequency plan (EU 869.7–870.0 MHz, continuous transmission ≤ 5 mW allowed;
+check your local rules):
+
+| Role | Frequency | Offset |
+|---|---|---|
+| sync | 869.830 MHz | 0 |
+| target | 869.730 MHz | −100 kHz |
+| target | 869.905 MHz | +75 kHz |
+| target | 869.955 MHz | +125 kHz |
+
+No third-order intermodulation product (2·f1 − f2) of any two of these lands
+within 25 kHz of a target.
+
+## Install
+
+```sh
+pip install -r requirements.txt     # numpy, pyrtlsdr (+ librtlsdr from your package manager)
+```
+
+## Run the GUI
+
+```sh
+python locator.py --demo                        # no radio: simulated walk, try everything
+python locator.py --gain 29.7                   # live with two dongles
+python locator.py --files 0.iq 1.iq             # replay rtl_sdr recordings (looped, real time)
+```
+
+Then open <http://localhost:8080>. Add `--host 0.0.0.0` to open it from another device.
+All options of `dual_sdr_phase.py` (`--gain`, `--offsets`, `--sync-baud`, …) work here too.
+
+### Using it
+
+1. **Room**: set the room size in *Settings*. North is up on the map.
+2. **Transmitters**: drag each one to where it really is; set its frequency.
+   Add **markers** (doors, desks…) as references. Double-click anything to rename it,
+   select it and press *Del* to delete it. Hover over any object (or over *you*) to see the
+   distance and bearing to everything else.
+3. **Calibrate**: drag **me** to where you stand, hold the laptop facing **north (up on
+   the map)**, keep still for ~3 s and press **Calibrate**. This measures the sync's phase
+   offset, the antennas' mounting angle and which side dongle 0's antenna is on.
+4. Walk around. Small fading dots are the instant estimates; the bold compass is the
+   average of the last few seconds and points where you face.
+
+If the estimate jumps to a wrong place, drag **me** roughly to where you are: the solver
+restarts from there.
+
+## How it works
+
+* `dual_sdr_phase.py` – the receiver. Finds the sync by its PN9 keying, aligns the two
+  dongles' sample streams to a fraction of a sample using the sync's sidebands, and
+  measures each target's phase difference between antenna A (dongle 0) and B (dongle 1).
+  Can also be run on its own and prints the phases.
+* `solver.py` – position and heading. For each candidate pose it predicts every target's
+  phase difference from the geometry (`2π/λ · (|s−B| − |s−A|) + offset`), searches the
+  whole room on a grid and refines the best candidates.
+* `locator.py` – web server: runs the receiver and solver, stores the map and
+  calibration in `layout.json`, streams results to the page (`web/`).
+
+### Limits worth knowing
+
+* With **3 transmitters** there are exactly as many measurements as unknowns
+  (x, y, heading). Usually several poses fit the phases perfectly; the solver picks the
+  one closest to your previous position and uses received power as a weak tie-breaker.
+  In simulation this gives ~0.25 m median error but occasional jumps to a wrong pose.
+  Two ways to make it much more robust:
+  * **a 4th transmitter** (another CC1101 at e.g. 869.780 MHz), or
+  * **Heading locked** (Settings): keep the laptop facing one direction, and only x, y
+    are solved for (90 % of errors < 0.5 m in simulation).
+* A pair of antennas cannot tell front from back; the panel shows both possible angles
+  for each transmitter.
+* Indoors, reflections distort phases near walls and metal. Calibrate where you will use it.
+
+## Command-line receiver
+
+```sh
+python dual_sdr_phase.py --gain 29.7            # live, prints phases twice a second
+python dual_sdr_phase.py --files 0.iq 1.iq      # recordings made with rtl_sdr -f 869600000 -s 2048000 -g 29.7
+python dual_sdr_phase.py --simulate             # synthetic IQ data
+```

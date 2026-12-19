@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>radio-location</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand">radio-location</div>
+  <div id="status" class="status"><span class="dot"></span><span id="status-text">connecting…</span></div>
+  <div class="tools">
+    <button id="btn-marker" title="Add a reference marker (door, desk…)">+ Marker</button>
+    <button id="btn-tx" title="Add a transmitter">+ Transmitter</button>
+    <button id="btn-cal" class="primary" title="Stand on the 'me' spot facing north (up), then press">Calibrate</button>
+    <button id="btn-clear" title="Clear the position traces">Clear traces</button>
+    <button id="btn-fit" title="Fit the room in the window (F)">Fit view</button>
+    <label id="demo-walk" class="toggle hidden"><input type="checkbox" id="chk-walk"> Simulated walk</label>
+  </div>
+</header>
+<main>
+  <div id="map">
+    <canvas id="canvas"></canvas>
+    <div id="tooltip" class="tooltip hidden"></div>
+    <input id="rename" class="rename hidden" type="text" spellcheck="false">
+    <div class="hint">Drag objects · double-click to rename · Del to delete · scroll to zoom · drag empty space to pan</div>
+  </div>
+  <aside id="panel">
+    <section>
+      <h2>You</h2>
+      <div id="pose" class="pose"></div>
+      <div id="pose-note" class="note"></div>
+    </section>
+    <section>
+      <h2>Transmitters</h2>
+      <div id="tx-list"></div>
+      <div id="sync" class="small"></div>
+    </section>
+    <section>
+      <h2>Calibration</h2>
+      <div id="cal" class="small"></div>
+      <p class="note">Put the <b>me</b> marker where you stand, face <b>north (up on the map)</b>
+        with the laptop, wait a few seconds, then press <b>Calibrate</b>.</p>
+    </section>
+    <section>
+      <h2>Markers</h2>
+      <div id="marker-list"></div>
+    </section>
+    <section>
+      <h2>Settings</h2>
+      <div id="settings" class="settings"></div>
+    </section>
+  </aside>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
