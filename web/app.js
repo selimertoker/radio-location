@@ -88,6 +88,7 @@ function draw() {
   ctx.fillRect(0, 0, W, H);
   if (!S.layout) return;
   drawGrid(W, H);
+  drawAlternatives();
   drawTraces();
   drawHoverLines();
   for (const o of objects()) if (o.type === "marker") drawMarker(o);
@@ -222,6 +223,38 @@ function drawTraces() {
   ctx.globalAlpha = 1;
 }
 
+function drawAlternatives() {
+  // Other poses that fit the phases as well as the chosen one: faint grey
+  // dots that fade like the traces, rings + heading for the latest estimate.
+  if (!S.live || !S.live.traces || !S.live.traces.length) return;
+  const span = Math.max(1, S.layout.settings.average_seconds * 2);
+  ctx.save();
+  ctx.fillStyle = "#9aa5b4"; ctx.strokeStyle = "#9aa5b4";
+  for (const t of S.live.traces) {
+    if (t.age > span || !t.alts) continue;
+    const a = 1 - t.age / span;
+    for (const p of t.alts) {
+      const [sx, sy] = toScreen(p.x, p.y);
+      ctx.globalAlpha = 0.05 + 0.25 * a * a;
+      ctx.beginPath(); ctx.arc(sx, sy, 2.5, 0, 2 * Math.PI); ctx.fill();
+    }
+  }
+  const latest = S.live.traces.reduce((m, t) => (t.age < m.age ? t : m), S.live.traces[0]);
+  ctx.globalAlpha = 0.45; ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]);
+  for (const p of latest.alts || []) {
+    const [sx, sy] = toScreen(p.x, p.y), hr = p.heading * Math.PI / 180;
+    ctx.beginPath(); ctx.arc(sx, sy, 13, 0, 2 * Math.PI); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + 20 * Math.sin(hr), sy - 20 * Math.cos(hr)); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.globalAlpha = 0.6; ctx.font = "10px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "top";
+  for (const p of latest.alts || []) {
+    const [sx, sy] = toScreen(p.x, p.y);
+    ctx.fillText("also fits", sx, sy + 15);
+  }
+  ctx.restore();
+}
+
 function drawYou() {
   const a = S.live && S.live.average;
   if (!a) return;
@@ -270,6 +303,7 @@ function drawDemoTruth() {
 }
 
 function hoverPoint() {
+  if (S.drag) return objects().find((o) => o.id === S.drag.id) || null;
   if (!S.hover) return null;
   if (S.hover.id === "__you") { const a = S.live && S.live.average; return a ? { id: "__you", name: "you (estimated)", x: a.x, y: a.y } : null; }
   return objects().find((o) => o.id === S.hover.id) || null;
@@ -277,7 +311,7 @@ function hoverPoint() {
 
 function drawHoverLines() {
   const h = hoverPoint();
-  if (!h || S.drag) return;
+  if (!h) return;
   ctx.save();
   ctx.setLineDash([5, 5]); ctx.lineWidth = 1; ctx.strokeStyle = "rgba(221,227,234,.35)";
   for (const o of objects()) {
@@ -301,7 +335,7 @@ function frame() {
 // ---------------------------------------------------------------- tooltip
 function showTooltip(mx, my) {
   const tip = $("tooltip"), h = hoverPoint();
-  if (!h || S.drag) { tip.classList.add("hidden"); return; }
+  if (!h) { tip.classList.add("hidden"); return; }
   const rows = [];
   const others = objects().filter((o) => o.id !== h.id);
   if (h.id !== "__you" && S.live && S.live.average) {
@@ -320,7 +354,8 @@ function showTooltip(mx, my) {
       (row && row.present ? `Δφ ${signed(row.dphi_deg)}° ± ${fmt(row.std_deg)} · ${fmt(row.level_db, 0)} dB` : "not seen") + "</div>";
   }
   tip.innerHTML = `<h3>${esc(h.name)}</h3><div class="small">x ${fmt(h.x, 2)} m · y ${fmt(h.y, 2)} m</div>${extra}` +
-    (rows.length ? `<table>${rows.join("")}</table><div class="small">distance · bearing from ${esc(h.name)}</div>` : "");
+    (rows.length ? `<table>${rows.join("")}</table><div class="small">distance · bearing from ${esc(h.name)}</div>` : "") +
+    (S.drag ? `<div class="small">snaps to 5 cm · hold Alt for free placement</div>` : "");
   tip.classList.remove("hidden");
   const r = $("map").getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight;
   tip.style.left = `${Math.min(mx + 16, r.width - tw - 6)}px`;
@@ -366,7 +401,7 @@ window.addEventListener("mousemove", (e) => {
     o.x = Math.round((wx + S.drag.dx) / snap) * snap;
     o.y = Math.round((wy + S.drag.dy) / snap) * snap;
     S.drag.moved = true;
-    showDragInfo(o, sx, sy);
+    showTooltip(sx, sy);
     requestDraw();
     return;
   }
@@ -404,13 +439,6 @@ window.addEventListener("keydown", (e) => {
   if ((e.key === "Delete" || e.key === "Backspace") && S.selected) deleteObject(S.selected);
   if (e.key === "f" || e.key === "F") fitView();
 });
-
-function showDragInfo(o, sx, sy) {
-  const tip = $("tooltip");
-  tip.innerHTML = `<h3>${esc(o.name)}</h3><div class="small">x ${fmt(o.x, 2)} m · y ${fmt(o.y, 2)} m (Alt: no snapping)</div>`;
-  tip.classList.remove("hidden");
-  tip.style.left = `${sx + 16}px`; tip.style.top = `${sy + 16}px`;
-}
 
 function startRename(id) {
   const o = objects().find((q) => q.id === id), inp = $("rename");
@@ -576,7 +604,7 @@ function updateLive() {
   const notes = [];
   if (!L.calibrated) notes.push("Not calibrated yet – the position will be off until you calibrate.");
   if (a && a.alternatives > 1)
-    notes.push(`${a.alternatives} different positions fit the phases; showing the one closest to your previous position. ` +
+    notes.push(`${a.alternatives} different positions fit the phases (the others are drawn faintly as "also fits"); showing the one closest to your previous position. ` +
       `If it is wrong, drag <b>me</b> to roughly where you are to restart from there.`);
   if (S.layout.settings.heading_locked) notes.push(`Heading locked to ${fmt(S.layout.settings.locked_heading_deg, 0)}° – solving for position only.`);
   note.innerHTML = notes.join("<br>");

@@ -267,14 +267,20 @@ class PoseSolver:
         self.prev = (x, y, h, t)
 
         resid = np.degrees(wrap(mvec - predict(x, y, h, meas, spacing, cal)))
-        distinct = []
-        for r in plausible:
-            if all(math.hypot(r[0] - d[0], r[1] - d[1]) > 0.5 for d in distinct):
-                distinct.append(r)
+        # Other poses that fit about as well, more than 0.5 m from the chosen one.
+        alts = []
+        for r in sorted(plausible, key=lambda r: r[3]):
+            if math.hypot(r[0] - x, r[1] - y) <= 0.5:
+                continue
+            if any(math.hypot(r[0] - a[0], r[1] - a[1]) <= 0.5 for a in alts):
+                continue
+            alts.append(r)
         return {"x": float(x), "y": float(y), "heading": float(h), "t": t,
                 "cost": float(j), "rms_deg": float(np.sqrt(np.mean(resid ** 2))),
                 "residuals_deg": {m.name: float(r) for m, r in zip(meas, resid)},
-                "alternatives": len(distinct), "n_tx": len(meas)}
+                "alternatives": 1 + len(alts), "n_tx": len(meas),
+                "alternative_poses": [{"x": float(a[0]), "y": float(a[1]),
+                                       "heading": float(a[2]), "cost": float(a[3])} for a in alts]}
 
 
 def calibrate(x, y, meas, spacing, heading=0.0, fit_mount=True, max_mount=25.0):

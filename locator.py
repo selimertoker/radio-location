@@ -316,7 +316,8 @@ class App:
                 "clipping": summary.get("clipping", False), "targets": rows,
                 "estimate": est, "average": avg,
                 "traces": [{"x": e["x"], "y": e["y"], "heading": e["heading"],
-                            "age": now - e["t"]} for e in self.estimates],
+                            "age": now - e["t"], "alts": e.get("alternative_poses", [])}
+                           for e in self.estimates],
                 "calibrated": cal.valid,
                 "demo": ({"walking": self.demo.walking, "truth": self.demo.truth}
                          if self.demo else None),

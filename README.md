@@ -59,13 +59,14 @@ All options of `dual_sdr_phase.py` (`--gain`, `--offsets`, `--sync-baud`, …) w
 1. **Room**: set the room size in *Settings*. North is up on the map.
 2. **Transmitters**: drag each one to where it really is; set its frequency.
    Add **markers** (doors, desks…) as references. Double-click anything to rename it,
-   select it and press *Del* to delete it. Hover over any object (or over *you*) to see the
-   distance and bearing to everything else.
+   select it and press *Del* to delete it. Hover over or drag any object (or hover over
+   *you*) to see the distance and bearing to everything else.
 3. **Calibrate**: drag **me** to where you stand, hold the laptop facing **north (up on
    the map)**, keep still for ~3 s and press **Calibrate**. This measures the sync's phase
    offset, the antennas' mounting angle and which side dongle 0's antenna is on.
 4. Walk around. Small fading dots are the instant estimates; the bold compass is the
-   average of the last few seconds and points where you face.
+   average of the last few seconds and points where you face. Other positions that fit
+   the phases equally well are drawn faintly as dashed "also fits" rings.
 
 If the estimate jumps to a wrong place, drag **me** roughly to where you are: the solver
 restarts from there.
@@ -75,7 +76,11 @@ restarts from there.
 * `dual_sdr_phase.py` – the receiver. Finds the sync by its PN9 keying, aligns the two
   dongles' sample streams to a fraction of a sample using the sync's sidebands, and
   measures each target's phase difference between antenna A (dongle 0) and B (dongle 1).
-  Can also be run on its own and prints the phases.
+  Can also be run on its own and prints the phases. It is multithreaded: each dongle
+  streams in its own thread, a reader thread prepares aligned blocks, the processing
+  loop runs the two dongles' FFTs on a small thread pool (`--threads`, 1 = single
+  thread) and a reporter thread hands results to the printer or the GUI, so a slow
+  consumer never holds up the measurement. One 32 ms block takes ~10 ms to process.
 * `solver.py` – position and heading. For each candidate pose it predicts every target's
   phase difference from the geometry (`2π/λ · (|s−B| − |s−A|) + offset`), searches the
   whole room on a grid and refines the best candidates.

@@ -363,20 +363,30 @@ def clip_fraction(x):
     return float(np.mean((np.abs(x.real) >= CLIP_LEVEL) | (np.abs(x.imag) >= CLIP_LEVEL)))
 
 
-def narrow_lines(p_db, freqs, min_db, local_bins, mask=None):
+def local_floor(p_db, chunk):
+    """Median level of every chunk of bins, repeated to full length: the
+    'neighbourhood' noise floor of each bin (one vectorised median)."""
+    m = len(p_db) // chunk
+    med = np.median(p_db[: m * chunk].reshape(m, chunk), axis=1)
+    fl = np.repeat(med, chunk)
+    if len(fl) < len(p_db):
+        fl = np.concatenate([fl, np.full(len(p_db) - len(fl), med[-1])])
+    return fl
+
+
+def narrow_lines(p_db, freqs, min_db, local_bins, mask=None, floor_local=None,
+                 floor=None):
     """Indices of lines that stand out min_db above both the global floor and
     their own neighbourhood (rejects the continuous PN9 sideband spectrum)."""
-    floor = np.median(p_db)
+    if floor_local is None:
+        floor_local = local_floor(p_db, 2 * local_bins)
+    if floor is None:
+        floor = np.median(p_db)
     mid = p_db[1:-1]
     cand = np.nonzero((mid > p_db[:-2]) & (mid >= p_db[2:]) & (mid > floor + min_db))[0] + 1
     if mask is not None:
         cand = cand[mask[cand]]
-    out = []
-    for i in cand:
-        lo, hi = max(0, i - local_bins), min(len(p_db), i + local_bins)
-        if p_db[i] >= np.median(p_db[lo:hi]) + min_db:
-            out.append(i)
-    return out
+    return cand[p_db[cand] >= floor_local[cand] + min_db]
 
 
 def strong_lines(x, fs, n_max=10, min_db=20.0, min_sep=1.5e3):
@@ -504,8 +514,12 @@ class BlockResult:
 
 
 class BlockProcessor:
+    """Per-block measurement. With an executor (a thread pool), the two
+    dongles' spectra and the timing FFTs are computed in parallel; numpy
+    releases the GIL inside FFTs, so this uses two CPU cores."""
+
     def __init__(self, n, fs, fc, sync: SyncInfo, offsets_hz, offset_tol,
-                 threshold_db=12.0, sync_bw=SYNC_BW, spur_db=SPUR_DB):
+                 threshold_db=12.0, sync_bw=SYNC_BW, spur_db=SPUR_DB, executor=None):
         self.n, self.fs, self.fc = n, fs, fc
         self.sync = sync
         self.offsets = offsets_hz
@@ -519,6 +533,14 @@ class BlockProcessor:
         self.freqs = np.fft.fftfreq(n, 1 / fs)
         self.bin_hz = fs / n
         self.local = int(3e3 / self.bin_hz)
+        self.ex = executor
+        # Fast single-frequency DFT: sample n = cols*row + col, so the phase
+        # ramp factors into two short vectors (row starts x within a row).
+        self.cols = 256 if n % 256 == 0 else None
+        if self.cols:
+            self.rows = n // self.cols
+            self.k_col = np.arange(self.cols)
+            self.k_row = np.arange(self.rows) * self.cols
         self.delay = sync.delay          # D, samples
         self.rate = None                 # dD/dn from the LO offset
         self.outliers = 0
@@ -532,14 +554,59 @@ class BlockProcessor:
         return self.freqs[i] + parabolic(p[(i - 1) % n], p[i], p[(i + 1) % n]) * self.bin_hz, i
 
     def _amp(self, xw, f):
-        return np.dot(xw, np.exp(-2j * np.pi * f * self.t_c)) / self.wsum
+        """Complex amplitude at frequency f, phase referenced to the block centre."""
+        if not self.cols:
+            return np.dot(xw, np.exp(-2j * np.pi * f * self.t_c)) / self.wsum
+        w = -2j * np.pi * f / self.fs
+        inner = xw.reshape(self.rows, self.cols) @ np.exp(w * self.k_col)
+        return np.exp(-w * (self.n - 1) / 2) * (np.exp(w * self.k_row) @ inner) / self.wsum
 
-    def _measure_delay(self, XA, XBs, p, fsa):
+    def _ramp(self, f):
+        """exp(-2j*pi*f*t_c) for the block, built from two short vectors."""
+        if not self.cols:
+            return np.exp(-2j * np.pi * f * self.t_c)
+        w = -2j * np.pi * f / self.fs
+        outer = np.exp(w * self.k_row)[:, None] * np.exp(w * self.k_col)[None, :]
+        return np.exp(-w * (self.n - 1) / 2) * outer.ravel()
+
+    def _keying(self, X, f):
+        """Sync health check: modulation index of the envelope within +/-1.5 kHz
+        of f (~0 for a carrier, ~0.5+ for the keyed sync). Taken from the
+        block's spectrum X with a small 128-point inverse FFT, which gives the
+        band-passed signal every n/128 samples; the window taper is divided
+        out and only the middle 60 % of the block is used."""
+        half = int(1.5e3 / self.bin_hz)
+        m = 128
+        while m < 2 * half + 1:
+            m *= 2
+        k = np.arange(-half, half + 1)
+        i0 = int(round(f / self.bin_hz))
+        Y = np.zeros(m, complex)
+        Y[k % m] = X[(i0 + k) % self.n]
+        env = np.abs(np.fft.ifft(Y)) / np.maximum(self.win[:: self.n // m][:m], 1e-3)
+        env = env[int(0.2 * m): int(0.8 * m)]
+        return float(env.std() / (env.mean() + 1e-12))
+
+    def _run(self, *calls):
+        """Run (function, args...) tuples, in parallel when there is a pool."""
+        if self.ex is None:
+            return [c[0](*c[1:]) for c in calls]
+        futures = [self.ex.submit(*c) for c in calls]
+        return [f.result() for f in futures]
+
+    def _spectrum(self, x):
+        xw = x * self.win
+        X = np.fft.fft(xw)
+        p = 20 * np.log10(np.abs(X) / self.wsum + 1e-12)
+        fl = local_floor(p, 2 * self.local)
+        return xw, X, p, fl, float(np.median(fl[:: 2 * self.local]))
+
+    def _measure_delay(self, XA, XBs, p, fsa, fl, floor):
         """Slope of the cross-spectrum phase over the sync band -> D."""
         band = np.abs(self.freqs - fsa) <= self.sync_bw
         band &= np.abs(self.freqs) > DC_GUARD
         # Notch other narrow lines (targets' spurs, other signals) in the band.
-        for i in narrow_lines(p, self.freqs, 15.0, self.local, band):
+        for i in narrow_lines(p, self.freqs, 15.0, self.local, band, fl, floor):
             if abs(self.freqs[i] - fsa) > 500:
                 band &= np.abs(self.freqs - self.freqs[i]) > 600
         # Whole samples: cross-correlation peak near the current estimate
@@ -564,23 +631,20 @@ class BlockProcessor:
     def process(self, xa, xb):
         self.blocks += 1
         clipped = max(clip_fraction(xa), clip_fraction(xb))
-        xa_w, xb_w = xa * self.win, xb * self.win
-        XA, XB = np.fft.fft(xa_w), np.fft.fft(xb_w)
-        pa = 20 * np.log10(np.abs(XA) / self.wsum + 1e-12)
-        pb = 20 * np.log10(np.abs(XB) / self.wsum + 1e-12)
-        floor_a = np.median(pa)
+        (xa_w, XA, pa, fla, floor_a), (xb_w, XB, pb, flb, floor_b) = self._run(
+            (self._spectrum, xa), (self._spectrum, xb))
 
         # Sync carrier on each dongle (follows slow drift) and a health check.
         fsa, ia = self._peak(pa, self.sync.freq_a, 300)
         fsb, _ = self._peak(pb, self.sync.freq_b, 300)
         level = pa[ia] - floor_a
-        mi = modulation_index(envelope(xa, self.fs, fsa, 1.5e3))
+        lo_off = fsb - fsa
+        mi = self._keying(XA, fsa)
         if level < 20 or mi < 0.15:
             self.bad_sync += 1
             return BlockResult(False, self.fc + fsa, level, clipped=clipped)
         self.bad_sync = 0
         self.sync.freq_a, self.sync.freq_b = fsa, fsb
-        lo_off = fsb - fsa
         zs = self._amp(xa_w, fsa) * np.conj(self._amp(xb_w, fsb))
 
         # Timing. LO and sample clock share each dongle's crystal, so the
@@ -588,8 +652,8 @@ class BlockProcessor:
         r = lo_off / self.fc
         self.rate = r if self.rate is None else 0.9 * self.rate + 0.1 * r
         self.delay += self.rate * self.n
-        XBs = np.fft.fft(xb_w * np.exp(-2j * np.pi * lo_off * self.t_c))
-        meas = self._measure_delay(XA, XBs, pa, fsa)
+        XBs = np.fft.fft(xb_w * self._ramp(lo_off))       # B moved onto A's frequency grid
+        meas = self._measure_delay(XA, XBs, pa, fsa, fla, floor_a)
         if abs(meas - self.delay) < DELAY_OUTLIER or self.outliers >= 5:
             gain = 1.0 if self.outliers >= 5 or self.blocks < 3 else DELAY_GAIN
             self.delay += gain * (meas - self.delay)
@@ -604,12 +668,10 @@ class BlockProcessor:
             if abs(centre) + self.tol > self.fs / 2 * 0.9:
                 continue
             fa, i = self._peak(pa, centre, self.tol)
-            lo, hi = max(0, i - self.local), min(len(pa), i + self.local)
-            if (pa[i] - floor_a < self.threshold_db or
-                    pa[i] < np.median(pa[lo:hi]) + self.threshold_db):
+            if pa[i] - floor_a < self.threshold_db or pa[i] < fla[i] + self.threshold_db:
                 continue
             fb, j = self._peak(pb, fa + lo_off, 8 * self.bin_hz)
-            if pb[j] - np.median(pb) < self.threshold_db:
+            if pb[j] - floor_b < self.threshold_db:
                 continue
             zt = self._amp(xa_w, fa) * np.conj(self._amp(xb_w, fb))
             z = zt * np.conj(zs) * np.exp(2j * np.pi * (fa - fsa) * self.delay / self.fs)
@@ -696,19 +758,135 @@ def report(summary):
               f"({tg['seen']}/{tg['of']}){note}")
 
 
+class BlockReader:
+    """Reader thread: keeps a short queue of aligned blocks ready, so reading
+    and converting samples overlaps with processing. Stream re-alignments
+    requested by the processor are applied here; every block carries the
+    total shift applied before it was read."""
+
+    def __init__(self, aligner, n, threaded=True, depth=4):
+        self.aligner, self.n, self.threaded = aligner, n, threaded
+        self.shift_total = 0
+        self.requests = queue.Queue()
+        self.error = None
+        if threaded:
+            self.q = queue.Queue(maxsize=depth)
+            self.halt = threading.Event()
+            self.thread = threading.Thread(target=self._loop, daemon=True, name="block-reader")
+            self.thread.start()
+
+    def _apply_shifts(self):
+        while True:
+            try:
+                d = self.requests.get_nowait()
+            except queue.Empty:
+                return
+            self.aligner.shift(d)
+            self.shift_total += d
+            self.aligner.realigns += 1
+
+    def _loop(self):
+        try:
+            while not self.halt.is_set():
+                self._apply_shifts()
+                xa, xb = self.aligner.read(self.n)
+                item = (xa, xb, self.shift_total)
+                while not self.halt.is_set():
+                    try:
+                        self.q.put(item, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:            # EOFError at the end of files, too
+            self.error = exc
+
+    def get(self):
+        if not self.threaded:
+            self._apply_shifts()
+            xa, xb = self.aligner.read(self.n)
+            return xa, xb, self.shift_total
+        while True:
+            try:
+                return self.q.get(timeout=0.2)
+            except queue.Empty:
+                if not self.thread.is_alive():
+                    raise self.error or EOFError()
+
+    def request_shift(self, d):
+        self.requests.put(d)
+
+    def close(self):
+        """Stop reading (blocks still queued are dropped)."""
+        if self.threaded:
+            self.halt.set()
+            self.thread.join(timeout=5)
+
+
+class Reporter:
+    """Calls on_report in its own thread so a slow consumer (printing, the
+    GUI's position solver) never holds up the measurement. If it falls
+    behind, the oldest waiting report is dropped."""
+
+    def __init__(self, fn, threaded=True):
+        self.fn, self.threaded = fn, threaded
+        if threaded:
+            self.q = queue.Queue(maxsize=4)
+            self.thread = threading.Thread(target=self._loop, daemon=True, name="reporter")
+            self.thread.start()
+
+    def _loop(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                return
+            try:
+                self.fn(item)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+
+    def put(self, summary):
+        if not self.threaded:
+            self.fn(summary)
+            return
+        while True:
+            try:
+                self.q.put_nowait(summary)
+                return
+            except queue.Full:
+                try:
+                    self.q.get_nowait()
+                except queue.Empty:
+                    pass
+
+    def close(self):
+        if self.threaded:
+            self.q.put(None)
+            self.thread.join(timeout=5)
+
+
 def run(aligner, fs, fc, args, offsets_hz, sync_hint, on_report=None, stop=None,
         on_status=None):
     """Measure until args.duration, EOF, Ctrl-C or stop.is_set().
     on_report(summary_dict) is called for every report interval (default: print).
-    on_status(text) gets state changes such as "waiting for sync"."""
-    on_report = on_report or report
+    on_status(text) gets state changes such as "waiting for sync".
+
+    Threads (unless --threads 1): the dongles' USB streams, a block reader,
+    this processing loop with a pool for the parallel FFTs, and a reporter."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    threads = max(1, getattr(args, "threads", 2))
+    threaded = threads > 1
+    pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="fft") if threaded else None
+    reporter = Reporter(on_report or report, threaded)
     say = on_status or print
     stopped = (lambda: stop is not None and stop.is_set())
+    done = (lambda t: (args.duration is not None and t >= args.duration) or stopped())
     aligner.start()
     t_data = 0.0
     try:
         aligner.read(int(SETTLE_SECONDS * fs))
-        while (args.duration is None or t_data < args.duration) and not stopped():
+        while not done(t_data):
             # -- search for a valid sync ------------------------------------
             try:
                 sync = acquire(aligner, fs, fc, args.sync_baud, sync_hint)
@@ -720,29 +898,39 @@ def run(aligner, fs, fc, args, offsets_hz, sync_hint, on_report=None, stop=None,
                 continue
             proc = BlockProcessor(args.block, fs, fc, sync, offsets_hz,
                                   args.offset_tol * 1e3, args.threshold,
-                                  spur_db=args.spur_db)
+                                  spur_db=args.spur_db, executor=pool)
             # -- track ---------------------------------------------------------
-            results = []
+            reader = BlockReader(aligner, proc.n, threaded)
+            results, last_tag, shift_pending = [], 0, False
             say("Tracking")
-            while (args.duration is None or t_data < args.duration) and not stopped():
-                xa, xb = aligner.read(proc.n)
-                t_data += proc.n / fs
-                res = proc.process(xa, xb)
-                results.append(res)
-                if proc.bad_sync >= SYNC_LOST_BLOCKS:
-                    say("Sync lost - searching again.")
-                    break
-                d = int(round(proc.delay))
-                if abs(d) >= REALIGN_SAMPLES:   # follow the clock drift
-                    aligner.shift(d)
-                    proc.after_shift(d)
-                    aligner.realigns += 1
-                if len(results) == args.avg:
-                    on_report(summarize(t_data, results, args.offsets, aligner, args.presence))
-                    results = []
+            try:
+                while not done(t_data):
+                    xa, xb, tag = reader.get()
+                    if tag != last_tag:             # a re-alignment took effect
+                        proc.after_shift(tag - last_tag)
+                        last_tag, shift_pending = tag, False
+                    t_data += proc.n / fs
+                    res = proc.process(xa, xb)
+                    results.append(res)
+                    if proc.bad_sync >= SYNC_LOST_BLOCKS:
+                        say("Sync lost - searching again.")
+                        break
+                    d = int(round(proc.delay))
+                    if abs(d) >= REALIGN_SAMPLES and not shift_pending:
+                        reader.request_shift(d)     # follow the clock drift
+                        shift_pending = True
+                    if len(results) == args.avg:
+                        reporter.put(summarize(t_data, results, args.offsets, aligner,
+                                               args.presence))
+                        results = []
+            finally:
+                reader.close()
     except (KeyboardInterrupt, EOFError):
         pass
     finally:
+        reporter.close()
+        if pool:
+            pool.shutdown(wait=False)
         aligner.stop()
 
 
@@ -771,6 +959,8 @@ def build_parser(p=None):
     p.add_argument("--spur-db", type=float, default=SPUR_DB,
                    help="ignore targets this many dB below the strongest target (0 = off)")
     p.add_argument("--avg", type=int, default=15, help="blocks per report")
+    p.add_argument("--threads", type=int, default=2,
+                   help="worker threads for the FFTs (1 = everything in one thread)")
     p.add_argument("--presence", type=float, default=0.5,
                    help="report a target only if seen in this fraction of blocks")
     p.add_argument("--duration", type=float, help="stop after this many seconds of data")
