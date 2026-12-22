@@ -19,12 +19,15 @@ It also records each transmitter's received power and distance there.
 
 With antennas closer than half a wavelength (17 cm at 869 MHz) the phase
 difference is unambiguous in angle, but a pair of antennas cannot tell
-front from back. With 3 transmitters there are usually a few poses that fit
-the phases exactly (3 transmitters = 3 equations for x, y and heading), so
-the phases alone cannot tell them apart. Two things break the tie:
-  - received power: a weak free-space model (level falls 20 dB per decade
-    of distance from the level recorded at calibration, +/- level_sigma dB);
-  - continuity: the pose closest to the previous estimate is preferred.
+front from back, and indoors reflections shift the phases by tens of degrees
+from this model even when they are measured to within 1 degree. PoseSolver is
+therefore a grid Bayes filter over (x, y, heading):
+  - phases are trusted to phase_sigma degrees (default 25), not to their
+    measurement noise, and one badly reflected phase can only cost so much;
+  - received power (mean of both antennas, relative to calibration, 20 dB per
+    decade of distance, +/- level_sigma dB) is used alongside the phases;
+  - the belief is carried from one update to the next and spreads at walking
+    speed, so the position moves instead of jumping between poses that fit.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from dataclasses import dataclass, field, asdict
 import numpy as np
 
 C_LIGHT = 299_792_458.0
+CAL_VERSION = 2                       # 2: ref_levels hold the mean power of both antennas
 
 
 def wrap(a):
@@ -61,6 +65,7 @@ class Calibration:
     ref_levels: dict = field(default_factory=dict)   # name -> [level_db, distance_m]
     valid: bool = False
     time: str = ""
+    version: int = 1                  # see CAL_VERSION
 
     def to_dict(self):
         return asdict(self)
@@ -120,167 +125,129 @@ def relative_angles(dphi_deg, freq, spacing, cal: Calibration):
     return norm(front), norm(back), clipped
 
 
-def _level_terms(meas, cal):
-    """(index, measured level, reference level, reference distance) for the
-    transmitters that have a level and a calibrated reference."""
-    out = []
-    for i, m in enumerate(meas):
-        ref = cal.ref_levels.get(m.name)
-        if m.level_db is not None and ref:
-            out.append((i, m.level_db, ref[0], max(ref[1], 0.2)))
-    return out
-
-
-def _level_cost(dist, terms, sigma):
-    """dist: (..., K) distances. Returns (...) cost."""
-    c = 0.0
-    for i, lev, ref, rd in terms:
-        pred = ref - 20 * np.log10(np.maximum(dist[..., i], 0.2) / rd)
-        c = c + (lev - pred) ** 2 / (2 * sigma ** 2)
-    return c
-
-
-def _cost(x, y, heading, meas, spacing, cal, w, terms=(), level_sigma=6.0):
-    r = wrap(np.radians([m.dphi_deg for m in meas]) - predict(x, y, heading, meas, spacing, cal))
-    c = float(np.sum(w * (1 - np.cos(r))))
-    if terms:
-        d = np.array([math.hypot(m.x - x, m.y - y) for m in meas])
-        c += float(_level_cost(d, terms, level_sigma))
-    return c
-
-
-def _nelder_mead(f, x0, steps, iters=120):
-    n = len(x0)
-    pts = [np.array(x0, float)] + [np.array(x0, float) + np.eye(n)[i] * steps[i] for i in range(n)]
-    vals = [f(p) for p in pts]
-    for _ in range(iters):
-        order = np.argsort(vals)
-        pts = [pts[i] for i in order]
-        vals = [vals[i] for i in order]
-        centroid = np.mean(pts[:-1], axis=0)
-        xr = centroid + (centroid - pts[-1])
-        fr = f(xr)
-        if fr < vals[0]:
-            xe = centroid + 2 * (centroid - pts[-1])
-            fe = f(xe)
-            pts[-1], vals[-1] = (xe, fe) if fe < fr else (xr, fr)
-        elif fr < vals[-2]:
-            pts[-1], vals[-1] = xr, fr
-        else:
-            xc = centroid + 0.5 * (pts[-1] - centroid)
-            fcv = f(xc)
-            if fcv < vals[-1]:
-                pts[-1], vals[-1] = xc, fcv
-            else:
-                pts = [pts[0] + 0.5 * (p - pts[0]) for p in pts]
-                vals = [f(p) for p in pts]
-    i = int(np.argmin(vals))
-    return pts[i], vals[i]
+def _blur(p, axis, sigma_cells, circular=False):
+    """Gaussian-like blur along one axis (repeated 3-point averages)."""
+    n = max(1, int(math.ceil(2 * sigma_cells ** 2)))
+    if p.shape[axis] < 3 or sigma_cells <= 0:
+        return p
+    q = sigma_cells ** 2 / (2 * n)                 # weight of each neighbour
+    for _ in range(n):
+        up, down = np.roll(p, 1, axis), np.roll(p, -1, axis)
+        if not circular:                           # reflect at the walls
+            first = [slice(None)] * p.ndim
+            last = list(first)
+            first[axis], last[axis] = 0, -1
+            up[tuple(first)] = p[tuple(first)]
+            down[tuple(last)] = p[tuple(last)]
+        p = (1 - 2 * q) * p + q * (up + down)
+    return p
 
 
 class PoseSolver:
-    """Grid search over the room, local refinement, continuity with the
-    previous estimate."""
+    """Grid Bayes filter over position and heading (see the module text)."""
+
+    WALK = 0.5                 # m per sqrt(s): how fast the position may spread
+    TURN = 45.0                # degrees per sqrt(s)
+    MEMORY = 0.5               # s: updates closer than this are not independent
+    OUTLIER = 0.05             # share of phases / levels that fit nothing
 
     def __init__(self):
-        self.prev = None              # (x, y, heading, t)
+        self.reset()
 
     def reset(self):
-        self.prev = None
+        self.belief = None
+        self.key = None
+        self.t = None
+
+    def _grid(self, bounds, fixed_heading):
+        xmin, xmax, ymin, ymax = bounds
+        step = max(0.1, math.sqrt((xmax - xmin) * (ymax - ymin) / 6000))
+        xs, ys = np.arange(xmin, xmax + 1e-9, step), np.arange(ymin, ymax + 1e-9, step)
+        hs = (np.arange(0, 360, 7.5) if fixed_heading is None
+              else np.array([float(fixed_heading) % 360]))
+        return xs, ys, hs, step
 
     def solve(self, meas, bounds, spacing, cal: Calibration, t, prior_xy=None,
-              level_sigma=6.0, fixed_heading=None):
+              level_sigma=8.0, fixed_heading=None, phase_sigma=25.0):
         """meas: list of Measurement (>= 2). bounds: (xmin, xmax, ymin, ymax).
-        fixed_heading: if set (degrees), only x and y are solved for.
-        Returns a dict or None."""
+        prior_xy: rough position to start from. fixed_heading: if set
+        (degrees), only x and y are solved for. Returns a dict or None."""
         if len(meas) < 2:
             return None
-        sig = np.radians([max(m.std_deg, 3.0) for m in meas])
-        w = 1.0 / sig ** 2
-        mvec = np.radians([m.dphi_deg for m in meas])
-        xmin, xmax, ymin, ymax = bounds
-        area = (xmax - xmin) * (ymax - ymin)
-        step = max(0.08, math.sqrt(area / 6000))
-        xs = np.arange(xmin, xmax + 1e-9, step)
-        ys = np.arange(ymin, ymax + 1e-9, step)
-        gx, gy = np.meshgrid(xs, ys)
-        P = np.stack([gx.ravel(), gy.ravel()], axis=1)                  # (Np, 2)
-        H = (np.arange(0, 360, 5.0) if fixed_heading is None
-             else np.array([float(fixed_heading)]))                    # (Nh,)
-        S = np.array([[m.x, m.y] for m in meas])                       # (K, 2)
-        kk = np.array([2 * np.pi * m.freq / C_LIGHT for m in meas])    # (K,)
-
-        V = S[None, :, :] - P[:, None, :]                              # (Np, K, 2)
-        dist = np.linalg.norm(V, axis=2)
-        Uhat = V / (dist[..., None] + 1e-9)
-        too_close = (dist < 0.15).any(axis=1)
-        Ub = unit(baseline_bearing(H, cal))                            # (Nh, 2)
-        cosang = np.einsum("pkd,hd->phk", Uhat, Ub)                    # (Np, Nh, K)
-        pred = np.radians(cal.phase_offset_deg) + kk * spacing * cosang
-        J = np.sum(w * (1 - np.cos(mvec - pred)), axis=2)              # (Np, Nh)
-        terms = _level_terms(meas, cal) if level_sigma else []
-        if terms:
-            J = J + _level_cost(dist, terms, level_sigma)[:, None]
-        J[too_close] = np.inf
-
-        # Distinct local minima: best cells with non-maximum suppression.
-        flat = np.argsort(J, axis=None)[:4000]
-        cands = []
-        for idx in flat:
-            pi, hi = np.unravel_index(idx, J.shape)
-            x, y, h = P[pi, 0], P[pi, 1], H[hi]
-            if any(math.hypot(x - c[0], y - c[1]) < 0.5 and
-                   abs((h - c[2] + 180) % 360 - 180) < 30 for c in cands):
-                continue
-            cands.append((x, y, h))
-            if len(cands) >= 8:
-                break
-
-        # Continuity prior.
-        if self.prev is not None:
-            px, py, ph, pt = self.prev
-            dt = max(0.0, t - pt)
-            sp, sh = 0.5 + 1.5 * dt, 30.0 + 90.0 * dt
-            prior = lambda x, y, h: ((x - px) ** 2 + (y - py) ** 2) / (2 * sp ** 2) + \
-                ((h - ph + 180) % 360 - 180) ** 2 / (2 * sh ** 2)
-        elif prior_xy is not None:
-            prior = lambda x, y, h: ((x - prior_xy[0]) ** 2 + (y - prior_xy[1]) ** 2) / (2 * 3.0 ** 2)
+        xs, ys, hs, step = self._grid(bounds, fixed_heading)
+        key = (tuple(bounds), fixed_heading)
+        X, Y = np.meshgrid(xs, ys, indexing="ij")
+        if self.belief is None or key != self.key:
+            b = np.ones((len(xs), len(ys), len(hs)), np.float64)
+            if prior_xy is not None:
+                b *= np.exp(-((X - prior_xy[0]) ** 2 + (Y - prior_xy[1]) ** 2) / 2.0)[..., None]
+            self.belief, self.key, dt = b / b.sum(), key, self.MEMORY
         else:
-            prior = lambda x, y, h: 0.0
+            dt = min(max(t - self.t, 0.02), 5.0)
+            b = _blur(self.belief, 0, self.WALK * math.sqrt(dt) / step)
+            b = _blur(b, 1, self.WALK * math.sqrt(dt) / step)
+            self.belief = _blur(b, 2, self.TURN * math.sqrt(dt) / 7.5, circular=True)
+        self.t = t
 
-        refined = []
-        for x0, y0, h0 in cands:
-            if fixed_heading is None:
-                f = lambda v: _cost(v[0], v[1], v[2], meas, spacing, cal, w, terms, level_sigma)
-                v, j = _nelder_mead(f, [x0, y0, h0], [step / 2, step / 2, 3.0])
-                refined.append((v[0], v[1], v[2] % 360, j))
-            else:
-                f = lambda v: _cost(v[0], v[1], h0, meas, spacing, cal, w, terms, level_sigma)
-                v, j = _nelder_mead(f, [x0, y0], [step / 2, step / 2])
-                refined.append((v[0], v[1], h0 % 360, j))
-        if not refined:
+        Ub = unit(baseline_bearing(hs, cal))                           # (Nh, 2)
+        logl = np.zeros(self.belief.shape)
+        for m in meas:
+            dx, dy = m.x - X, m.y - Y
+            dist = np.hypot(dx, dy)
+            sig = math.radians(math.hypot(phase_sigma, m.std_deg))
+            k = 2 * np.pi * m.freq / C_LIGHT * spacing
+            ux, uy = dx / np.maximum(dist, 0.1), dy / np.maximum(dist, 0.1)
+            pred = math.radians(cal.phase_offset_deg) + k * (
+                ux[..., None] * Ub[:, 0] + uy[..., None] * Ub[:, 1])
+            fit = np.exp((np.cos(math.radians(m.dphi_deg) - pred) - 1) / sig ** 2)
+            logl += np.log((1 - self.OUTLIER) * fit + self.OUTLIER)
+            ref = cal.ref_levels.get(m.name)
+            if level_sigma and ref and m.level_db is not None:
+                want = ref[0] - 20 * np.log10(np.maximum(dist, 0.3) / max(ref[1], 0.3))
+                fit = np.exp(-(m.level_db - want) ** 2 / (2 * level_sigma ** 2))
+                logl += np.log((1 - self.OUTLIER) * fit + self.OUTLIER)[..., None]
+        # Reflections are the same from one update to the next, so an update
+        # only counts for the share of new information it brings.
+        post = self.belief * np.exp(min(dt / self.MEMORY, 1.0) * (logl - logl.max()))
+        total = post.sum()
+        if not np.isfinite(total) or total <= 0:
+            self.reset()
             return None
-        best_fit = min(r[3] for r in refined)
-        # Poses that fit about as well as the best (within ~2 sigma overall).
-        plausible = [r for r in refined if r[3] <= best_fit + 2.0]
-        x, y, h, j = min(plausible, key=lambda r: r[3] + prior(r[0], r[1], r[2]))
-        self.prev = (x, y, h, t)
+        self.belief = post = post / total
 
-        resid = np.degrees(wrap(mvec - predict(x, y, h, meas, spacing, cal)))
-        # Other poses that fit about as well, more than 0.5 m from the chosen one.
-        alts = []
-        for r in sorted(plausible, key=lambda r: r[3]):
-            if math.hypot(r[0] - x, r[1] - y) <= 0.5:
-                continue
-            if any(math.hypot(r[0] - a[0], r[1] - a[1]) <= 0.5 for a in alts):
-                continue
-            alts.append(r)
-        return {"x": float(x), "y": float(y), "heading": float(h), "t": t,
-                "cost": float(j), "rms_deg": float(np.sqrt(np.mean(resid ** 2))),
+        modes = self._modes(post, X, Y, hs)
+        x, y, h, share = modes[0]
+        resid = np.degrees(wrap(np.radians([m.dphi_deg for m in meas]) -
+                                predict(x, y, h, meas, spacing, cal)))
+        alts = [m for m in modes[1:] if m[3] > 0.25 * share]
+        pxy = post.sum(axis=2)
+        spread = math.sqrt(float((pxy * ((X - x) ** 2 + (Y - y) ** 2)).sum()))
+        return {"x": x, "y": y, "heading": h, "t": t, "spread_m": spread,
+                "rms_deg": float(np.sqrt(np.mean(resid ** 2))),
                 "residuals_deg": {m.name: float(r) for m, r in zip(meas, resid)},
                 "alternatives": 1 + len(alts), "n_tx": len(meas),
-                "alternative_poses": [{"x": float(a[0]), "y": float(a[1]),
-                                       "heading": float(a[2]), "cost": float(a[3])} for a in alts]}
+                "alternative_poses": [{"x": a[0], "y": a[1], "heading": a[2],
+                                       "share": a[3]} for a in alts]}
+
+    @staticmethod
+    def _modes(post, X, Y, hs, radius=0.6, n=4):
+        """Separate places holding belief: (x, y, heading, share), best first."""
+        pxy = post.sum(axis=2)
+        left, out = pxy.copy(), []
+        for _ in range(n):
+            i, j = np.unravel_index(np.argmax(left), left.shape)
+            if left[i, j] <= 0:
+                break
+            near = np.hypot(X - X[i, j], Y - Y[i, j]) <= radius
+            w = np.where(near, left, 0)
+            share = float(w.sum())
+            if share < 0.03:
+                break
+            z = np.sum(post[near].sum(axis=0) * np.exp(1j * np.radians(hs)))
+            out.append((float((w * X).sum() / share), float((w * Y).sum() / share),
+                        float(np.degrees(np.angle(z)) % 360), share))
+            left[np.hypot(X - X[i, j], Y - Y[i, j]) <= 1.5 * radius] = 0
+        return sorted(out, key=lambda m: -m[3])
 
 
 def calibrate(x, y, meas, spacing, heading=0.0, fit_mount=True, max_mount=25.0):
@@ -307,4 +274,5 @@ def calibrate(x, y, meas, spacing, heading=0.0, fit_mount=True, max_mount=25.0):
     levels = {m.name: [float(m.level_db), float(math.hypot(m.x - x, m.y - y))]
               for m in meas if m.level_db is not None}
     return Calibration(float(np.degrees(c)), float(mount), a_left,
-                       {m.name: float(np.degrees(v)) for m, v in zip(meas, r)}, levels, True)
+                       {m.name: float(np.degrees(v)) for m, v in zip(meas, r)}, levels, True,
+                       version=CAL_VERSION)

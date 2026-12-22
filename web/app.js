@@ -562,6 +562,7 @@ function renderSettings() {
   add("Average over (s)", num(st, "average_seconds", { min: 0.3, step: "0.5" }));
   add("Trace length (s)", num(st, "trace_seconds", { min: 1, step: "1" }));
   add("Power weight σ (dB, 0 = off)", num(st, "level_sigma_db", { min: 0, step: "1" }));
+  add("Phase trust σ (°)", num(st, "phase_sigma_deg", { min: 3, step: "5" }));
   add("Heading locked", input("checkbox", st.heading_locked, (el) => { st.heading_locked = el.checked; saveLayout(); }));
   add("Locked heading (°)", num(st, "locked_heading_deg", { step: "5" }));
 }
@@ -606,6 +607,8 @@ function updateLive() {
   if (a && a.alternatives > 1)
     notes.push(`${a.alternatives} different positions fit the phases (the others are drawn faintly as "also fits"); showing the one closest to your previous position. ` +
       `If it is wrong, drag <b>me</b> to roughly where you are to restart from there.`);
+  if (e && L.calibrated && e.rms_deg > 35)
+    notes.push(`The phases do not match any position well (${fmt(e.rms_deg, 0)}° rms) – probably reflections or a misplaced transmitter. Do not trust this position.`);
   if (S.layout.settings.heading_locked) notes.push(`Heading locked to ${fmt(S.layout.settings.locked_heading_deg, 0)}° – solving for position only.`);
   note.innerHTML = notes.join("<br>");
   note.className = `note ${notes.length ? "warn" : ""}`;
@@ -640,7 +643,7 @@ $("chk-walk").onchange = (e) => api("/api/demo", { walking: e.target.checked }).
 $("btn-cal").onclick = async () => {
   const me = objects().find((o) => o.type === "laptop");
   if (!confirm(`Calibrate now?\n\nYou should be standing at "${me.name}" (${fmt(me.x, 2)}, ${fmt(me.y, 2)} m) ` +
-    `facing north (up on the map), and have stood still for a few seconds.`)) return;
+    `facing north (up on the map), and have stood still for at least 6 seconds.`)) return;
   try {
     const r = await api("/api/calibrate", {});
     const c = r.calibration;

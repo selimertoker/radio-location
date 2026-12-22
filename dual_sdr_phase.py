@@ -75,13 +75,13 @@ PN_PERIOD_BITS = 513       # measured repeat length of the CC1101 PN9 test mode
 OFFSETS_KHZ = [-120, -70, 70, 120]   # planned target offsets from the sync
 SPUR_DB = 35.0             # ignore targets this far below the strongest target
 OFFSET_TOL = 15e3          # Hz; crystal errors of the transmitters
-SYNC_BW = 50e3             # Hz; sync band used for the timing measurement
+SYNC_BW = 50e3             # Hz; sync band (+/-) for the timing (narrower bands gave biased timing)
 DC_GUARD = 5e3             # Hz around 0 ignored (RTL-SDR DC spike)
 MAX_LO_OFFSET = 60e3       # Hz; larger sync mismatch between dongles = error
 SETTLE_SECONDS = 0.3       # discarded after start-up
 REALIGN_SAMPLES = 64       # re-align streams when |D| reaches this
-DELAY_GAIN = 0.1           # smoothing of the per-block delay measurements
-DELAY_OUTLIER = 8.0        # samples; larger jumps are ignored (unless repeated)
+DELAY_GAIN = 0.02          # final smoothing of the per-block delay measurements
+DELAY_OUTLIER = 5.0        # samples; larger jumps are ignored (unless repeated)
 SYNC_LOST_BLOCKS = 30      # ~1 s without a valid sync -> search again
 MAX_BACKLOG_CHUNKS = 24    # drop data if processing falls this far behind
 CLIP_LEVEL = 0.99          # |I| or |Q| above this counts as clipped
@@ -502,6 +502,7 @@ class SlotResult:
     freq_abs: float
     phasor: complex
     level_db: float
+    power_db: float = 0.0        # mean of both antennas, dB re full scale
     ghost: str = ""
 
 
@@ -549,6 +550,7 @@ class BlockProcessor:
         self.outliers = 0
         self.bad_sync = 0
         self.blocks = 0
+        self.n_delay = 0                 # delay measurements averaged so far
 
     def _peak(self, p, f0, tol):
         idx = np.nonzero(np.abs(self.freqs - f0) <= tol)[0]
@@ -658,7 +660,12 @@ class BlockProcessor:
         XBs = np.fft.fft(xb_w * self._ramp(lo_off))       # B moved onto A's frequency grid
         meas = self._measure_delay(XA, XBs, pa, fsa, fla, floor_a)
         if abs(meas - self.delay) < DELAY_OUTLIER or self.outliers >= 5:
-            gain = 1.0 if self.outliers >= 5 or self.blocks < 3 else DELAY_GAIN
+            # Clock drift is predicted from the LO offset, so what is left is a
+            # constant: average it (gain 1/n), then keep a slow tracking gain.
+            if self.outliers >= 5:
+                self.n_delay = 0
+            self.n_delay += 1
+            gain = max(1.0 / self.n_delay, DELAY_GAIN)
             self.delay += gain * (meas - self.delay)
             self.outliers = 0
         else:
@@ -668,7 +675,7 @@ class BlockProcessor:
         slots = []
         for off in self.offsets:
             centre = fsa + off
-            if abs(centre) + self.tol > self.fs / 2 * 0.9:
+            if abs(centre) + self.tol > self.fs / 2 * 0.98:
                 continue
             fa, i = self._peak(pa, centre, self.tol)
             if pa[i] - floor_a < self.threshold_db or pa[i] < fla[i] + self.threshold_db:
@@ -678,7 +685,8 @@ class BlockProcessor:
                 continue
             zt = self._amp(xa_w, fa) * np.conj(self._amp(xb_w, fb))
             z = zt * np.conj(zs) * np.exp(2j * np.pi * (fa - fsa) * self.delay / self.fs)
-            slots.append(SlotResult(off / 1e3, self.fc + fa, z / abs(z), float(pa[i] - floor_a)))
+            slots.append(SlotResult(off / 1e3, self.fc + fa, z / abs(z), float(pa[i] - floor_a),
+                                    float(pa[i] + pb[j]) / 2))
 
         # Spurs: far below the strongest target (e.g. of another transmitter).
         if slots and self.spur_db:
@@ -731,6 +739,7 @@ def summarize(t, results, offsets_khz, aligner, presence):
             mean, std = circ_stats(np.array([sl.phasor for sl in items]))
             tgt.update(freq=items[-1].freq_abs,
                        level_db=float(np.mean([sl.level_db for sl in items])),
+                       power_db=float(np.mean([sl.power_db for sl in items])),
                        dphi_deg=float(np.degrees(mean)), std_deg=float(np.degrees(std)),
                        ghost=sum(1 for sl in items if sl.ghost) > len(items) / 2)
         out["targets"].append(tgt)

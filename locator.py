@@ -37,12 +37,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
 import dual_sdr_phase as dsp
-from solver import (Calibration, Measurement, PoseSolver, calibrate, predict,
+from solver import (CAL_VERSION, Calibration, Measurement, PoseSolver, calibrate, predict,
                     relative_angles, bearing_of)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 SLOT_TOL_KHZ = 15.0
+CALIBRATION_SECONDS = 6.0        # measurements averaged by the Calibrate button
 
 
 def default_layout():
@@ -56,8 +57,8 @@ def default_layout():
             "trace_seconds": 20.0,
             "heading_locked": False,
             "locked_heading_deg": 0.0,
-            "level_sigma_db": 6.0,
-            "calibration_seconds": 3.0,
+            "level_sigma_db": 8.0,
+            "phase_sigma_deg": 25.0,
         },
         "objects": [
             {"id": "me", "type": "laptop", "name": "me", "x": w / 2, "y": h / 2},
@@ -192,9 +193,10 @@ class DemoSource:
             ph = (ph + 180) % 360 - 180
             b = self.bias.setdefault(o["id"], random.gauss(0, 3))
             r = max(math.hypot(o["x"] - x, o["y"] - y), 0.2)
+            lev = 62 - 20 * math.log10(r) + b + random.gauss(0, 2)
             targets.append({"offset_khz": round((o["freq_mhz"] - st["sync_mhz"]) * 1000),
                             "seen": 8, "of": 8, "present": True, "freq": f,
-                            "level_db": 62 - 20 * math.log10(r) + b + random.gauss(0, 2),
+                            "level_db": lev, "power_db": lev - 100,
                             "dphi_deg": ph, "std_deg": 3.0, "ghost": False})
         return {"t": t, "blocks": 8, "dropped": 0, "realigns": 0, "sync_ok": True,
                 "clipping": False, "targets": targets,
@@ -237,6 +239,10 @@ class App:
                     self._save()
             except Exception as exc:
                 print(f"Could not read {self.layout_path}: {exc}; using defaults")
+        cal = lay.get("calibration")
+        if cal and cal.get("version", 1) < CAL_VERSION:
+            lay["calibration"] = None
+            print("The saved calibration is from an older version - please calibrate again.")
         if not any(o["type"] == "laptop" for o in lay["objects"]):
             lay["objects"].insert(0, default_layout()["objects"][0])
         return lay
@@ -305,7 +311,7 @@ class App:
             mean, spread = circ_mean_deg(ph, w)
             std = max(spread, min(t["std_deg"] for t in tgs) / math.sqrt(len(tgs)))
             meas.append(Measurement(oid, o["x"], o["y"], float(np.mean([t["freq"] for t in tgs])),
-                                    mean, std, float(np.mean([t["level_db"] for t in tgs]))))
+                                    mean, std, float(np.mean([t["power_db"] for t in tgs]))))
         return meas
 
     def handle_report(self, summary):
@@ -331,7 +337,7 @@ class App:
             if len(meas) >= 2:
                 est = self.solver.solve(
                     meas, bounds, spacing, cal, now, prior_xy=(me["x"], me["y"]),
-                    level_sigma=st["level_sigma_db"],
+                    level_sigma=st["level_sigma_db"], phase_sigma=st["phase_sigma_deg"],
                     fixed_heading=st["locked_heading_deg"] if st["heading_locked"] else None)
             if est:
                 self.estimates.append(est)
@@ -382,7 +388,7 @@ class App:
         with self.lock:
             st = self.layout["settings"]
             now = time.time()
-            recent = [s for t, s in self.reports if now - t <= st["calibration_seconds"]]
+            recent = [s for t, s in self.reports if now - t <= CALIBRATION_SECONDS]
             meas = self._measurements(recent)
             if not meas:
                 raise ValueError("No transmitters on the map are being received.")

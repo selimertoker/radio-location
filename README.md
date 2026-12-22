@@ -71,7 +71,7 @@ All options of `dual_sdr_phase.py` (`--gain`, `--offsets`, `--sync-baud`, …) w
    select it and press *Del* to delete it. Hover over or drag any object (or hover over
    *you*) to see the distance and bearing to everything else.
 3. **Calibrate**: drag **me** to where you stand, hold the laptop facing **north (up on
-   the map)**, keep still for ~3 s and press **Calibrate**. This measures the sync's phase
+   the map)**, keep still for at least 6 s and press **Calibrate**. This measures the sync's phase
    offset, the antennas' mounting angle and which side dongle 0's antenna is on.
 4. Walk around. Small fading dots are the instant estimates; the bold compass is the
    average of the last few seconds and points where you face. Other positions that fit
@@ -90,29 +90,32 @@ restarts from there.
   loop runs the two dongles' FFTs on a small thread pool (`--threads`, 1 = single
   thread) and a reporter thread hands results to the printer or the GUI, so a slow
   consumer never holds up the measurement. One 32 ms block takes ~10 ms to process.
-* `solver.py` – position and heading. For each candidate pose it predicts every target's
-  phase difference from the geometry (`2π/λ · (|s−B| − |s−A|) + offset`), searches the
-  whole room on a grid and refines the best candidates.
+* `solver.py` – position and heading. A grid Bayes filter over (x, y, heading): every
+  update compares the measured phases (`2π/λ · (|s−B| − |s−A|) + offset`) and received
+  powers with what each pose predicts. Phases are trusted to ±25° (*Phase trust σ*),
+  because reflections shift them by tens of degrees, and the belief moves at walking
+  speed, so the position does not jump between poses that fit about equally well.
 * `locator.py` – web server: runs the receiver and solver, stores the map and
   calibration in `layout.json`, streams results to the page (`web/`).
 
 ### Limits worth knowing
 
 * With only **3 transmitters** there are exactly as many measurements as unknowns
-  (x, y, heading), and usually several poses fit the phases perfectly. The 4th
-  transmitter over-determines the problem, so wrong poses fit worse and are rejected
-  far more often. Other poses that still fit are drawn faintly as "also fits"; the
-  solver picks the one closest to your previous position (received power is a weak
-  tie-breaker). **Heading locked** (Settings) helps further: keep the laptop facing one
-  direction and only x, y are solved for.
+  (x, y, heading); use 4. Other poses that still fit are drawn faintly as "also fits".
+* **Heading locked** (Settings): if you always face one direction, only x, y are solved for,
+  which avoids front/back mix-ups.
+* A lower *Phase trust σ* reacts faster but jumps more when there are reflections.
 * A pair of antennas cannot tell front from back; the panel shows both possible angles
   for each transmitter.
-* Indoors, reflections distort phases near walls and metal. Calibrate where you will use it.
+* Indoors, reflections distort the phases. In recordings from a 4.8 × 2.3 m setup the phases
+  were within 20° of the geometry at the calibration spot but up to 130° off elsewhere,
+  which moved the estimate by up to ~1.7 m. The GUI warns when the phases fit no position.
 
 ## Command-line receiver
 
 ```sh
 python dual_sdr_phase.py --gain 29.7            # live, prints phases twice a second
 python dual_sdr_phase.py --files 0.iq 1.iq      # recordings made with rtl_sdr -f 869600000 -s 2048000 -g 29.7
+                                                # (recorded at another -f? add e.g. --fc 869.0)
 python dual_sdr_phase.py --simulate             # synthetic IQ data
 ```
