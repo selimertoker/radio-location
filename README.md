@@ -17,8 +17,8 @@ on the map, the GUI works out where you are and which way you face.
 |---|---|
 | 2 × RTL-SDR | e.g. RTL-SDR Blog V3/V4. Fixed gain, **never `-g 0`** (auto) |
 | 2 antennas on the laptop | **≤ 17 cm apart** (half a wavelength at 869 MHz), else directions become ambiguous |
-| 1 × CC1101 + ESP32/Arduino as **sync** | midway between the two antennas |
-| 3 × CC1101 + ESP32/Arduino as **targets** | at fixed places in the room |
+| 1 × CC1101 + ESP32/Arduino (or an ADALM-Pluto) as **sync** | midway between the two antennas |
+| 4 × CC1101 + ESP32/Arduino as **targets** | at fixed places in the room (3 is the minimum) |
 
 **ADALM-Pluto as the sync**: instead of a CC1101, an ADALM-Pluto can be the sync
 transmitter: `python pluto_sync.py` (pyadi-iio). It sends the same 513-bit PN9 on-off
@@ -35,13 +35,16 @@ check your local rules):
 
 | Role | Frequency | Offset |
 |---|---|---|
-| sync | 869.830 MHz | 0 |
-| target | 869.730 MHz | −100 kHz |
-| target | 869.905 MHz | +75 kHz |
-| target | 869.955 MHz | +125 kHz |
+| sync | 869.850 MHz | 0 |
+| target | 869.730 MHz | −120 kHz |
+| target | 869.780 MHz | −70 kHz |
+| target | 869.920 MHz | +70 kHz |
+| target | 869.970 MHz | +120 kHz |
 
-No third-order intermodulation product (2·f1 − f2) of any two of these lands
-within 25 kHz of a target.
+The plan is symmetric around the sync, so the intermodulation product
+2·sync − target of each target lands on the mirrored target's slot. That only
+matters if the receiver is overloaded: keep the gain moderate (the GUI flags
+lines that look like intermodulation ghosts).
 
 ## Install
 
@@ -95,14 +98,13 @@ restarts from there.
 
 ### Limits worth knowing
 
-* With **3 transmitters** there are exactly as many measurements as unknowns
-  (x, y, heading). Usually several poses fit the phases perfectly; the solver picks the
-  one closest to your previous position and uses received power as a weak tie-breaker.
-  In simulation this gives ~0.25 m median error but occasional jumps to a wrong pose.
-  Two ways to make it much more robust:
-  * **a 4th transmitter** (another CC1101 at e.g. 869.780 MHz), or
-  * **Heading locked** (Settings): keep the laptop facing one direction, and only x, y
-    are solved for (90 % of errors < 0.5 m in simulation).
+* With only **3 transmitters** there are exactly as many measurements as unknowns
+  (x, y, heading), and usually several poses fit the phases perfectly. The 4th
+  transmitter over-determines the problem, so wrong poses fit worse and are rejected
+  far more often. Other poses that still fit are drawn faintly as "also fits"; the
+  solver picks the one closest to your previous position (received power is a weak
+  tie-breaker). **Heading locked** (Settings) helps further: keep the laptop facing one
+  direction and only x, y are solved for.
 * A pair of antennas cannot tell front from back; the panel shows both possible angles
   for each transmitter.
 * Indoors, reflections distort phases near walls and metal. Calibrate where you will use it.

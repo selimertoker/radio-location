@@ -51,7 +51,7 @@ def default_layout():
         "room": {"width": w, "height": h},
         "settings": {
             "antenna_spacing_cm": 14.0,
-            "sync_mhz": 869.830,
+            "sync_mhz": 869.850,
             "average_seconds": 3.0,
             "trace_seconds": 20.0,
             "heading_locked": False,
@@ -64,13 +64,58 @@ def default_layout():
             {"id": "tx1", "type": "transmitter", "name": "transmitter 1",
              "x": 0.5, "y": h - 0.5, "freq_mhz": 869.730},
             {"id": "tx2", "type": "transmitter", "name": "transmitter 2",
-             "x": w - 0.5, "y": h - 0.5, "freq_mhz": 869.905},
+             "x": w - 0.5, "y": h - 0.5, "freq_mhz": 869.780},
             {"id": "tx3", "type": "transmitter", "name": "transmitter 3",
-             "x": w / 2, "y": 0.5, "freq_mhz": 869.955},
+             "x": w - 0.5, "y": 0.5, "freq_mhz": 869.920},
+            {"id": "tx4", "type": "transmitter", "name": "transmitter 4",
+             "x": 0.5, "y": 0.5, "freq_mhz": 869.970},
             {"id": "door1", "type": "marker", "name": "door 1", "x": 0.0, "y": h / 2},
         ],
         "calibration": None,
+        "plan": PLAN_VERSION,
     }
+
+
+# Frequency plans: layouts saved with an older plan are moved to the current
+# one once (names, positions and other objects are kept).
+PLAN_VERSION = 2
+OLD_PLAN_1 = {"sync": 869.830, "map": {869.730: 869.730, 869.905: 869.920, 869.955: 869.970}}
+
+
+def migrate_layout(lay):
+    """Returns a list of changes made (empty if the layout was current)."""
+    changes = []
+    if lay.get("plan", 1) >= PLAN_VERSION:
+        return changes
+    st = lay["settings"]
+    if abs(st.get("sync_mhz", 0) - OLD_PLAN_1["sync"]) < 1e-6:
+        st["sync_mhz"] = 869.850
+        changes.append("sync 869.830 -> 869.850 MHz")
+    txs = [o for o in lay["objects"] if o["type"] == "transmitter"]
+    for o in txs:
+        for old, new in OLD_PLAN_1["map"].items():
+            if abs(o.get("freq_mhz", 0) - old) < 1e-6 and old != new:
+                o["freq_mhz"] = new
+                changes.append(f"{o['name']}: {old:.3f} -> {new:.3f} MHz")
+    used = {round(o.get("freq_mhz", 0), 3) for o in txs}
+    w, h = lay["room"]["width"], lay["room"]["height"]
+    spots = [(0.5, 0.5), (w - 0.5, 0.5), (0.5, h - 0.5), (w - 0.5, h - 0.5)]
+    for f in (869.730, 869.780, 869.920, 869.970):
+        if len(txs) >= 4:
+            break
+        if round(f, 3) in used:
+            continue
+        x, y = spots[len(txs) % 4]
+        o = {"id": f"tx-{int(f * 1000) % 1000}", "type": "transmitter",
+             "name": f"transmitter {len(txs) + 1}", "x": x, "y": y, "freq_mhz": f}
+        lay["objects"].append(o)
+        txs.append(o)
+        changes.append(f"added {o['name']} at {f:.3f} MHz (drag it to its real place)")
+    if changes and lay.get("calibration"):
+        lay["calibration"] = None
+        changes.append("calibration cleared (recalibrate with the new transmitters)")
+    lay["plan"] = PLAN_VERSION
+    return changes
 
 
 def _json_default(o):
@@ -183,6 +228,13 @@ class App:
                     saved = json.load(f)
                 lay.update({k: v for k, v in saved.items() if k != "settings"})
                 lay["settings"].update(saved.get("settings", {}))
+                lay["plan"] = saved.get("plan", 1)
+                changes = migrate_layout(lay)
+                if changes:
+                    print("Updated the saved layout to the new frequency plan:\n  " +
+                          "\n  ".join(changes))
+                    self.layout = lay
+                    self._save()
             except Exception as exc:
                 print(f"Could not read {self.layout_path}: {exc}; using defaults")
         if not any(o["type"] == "laptop" for o in lay["objects"]):
@@ -204,6 +256,7 @@ class App:
             old_me = next(o for o in self.layout["objects"] if o["type"] == "laptop")
             cal = self.layout.get("calibration")
             new["calibration"] = cal                     # only /api/calibrate changes it
+            new["plan"] = PLAN_VERSION
             self.layout = new
             me = next((o for o in new["objects"] if o["type"] == "laptop"), None)
             if me is None:

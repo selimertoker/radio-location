@@ -14,10 +14,11 @@
 
   Frequency plan (the receiver looks for targets only at these offsets
   from the sync, +/- 15 kHz for crystal errors):
-      sync     869.830 MHz
-      targets  869.730, 869.905, 869.955 MHz   (sync -100 / +75 / +125 kHz)
-  No intermodulation product 2*f1 - f2 of any two of these lands within
-  25 kHz of a target.
+      sync     869.850 MHz
+      targets  869.730, 869.780, 869.920, 869.970 MHz   (sync -120 / -70 / +70 / +120 kHz)
+  The plan is symmetric, so the intermodulation product 2*sync - target of
+  each target lands on the mirrored target's slot: keep the receiver gain
+  moderate so it does not overload.
   869.7-870.0 MHz is the EU sub-band that allows continuous transmission
   at up to 5 mW. Check your national rules.
   The code also works at 300-348, 387-464 and 779-928 MHz (TEST0 and the
@@ -52,7 +53,7 @@
 
 // ----------------------------------------------------------------- settings
 #define ROLE_SYNC      1              // 1 = sync transmitter, 0 = target (CW)
-#define TX_FREQ_HZ     869830000UL    // carrier frequency, Hz
+#define TX_FREQ_HZ     869850000UL    // carrier frequency, Hz
 #define TX_POWER_DBM   0              // -30, -20, -15, -10, 0, 5, 7 or 10 (<= 5 mW in 869.7-870 MHz)
 #define SYNC_BAUD      10000UL        // PN9 bit rate of the sync
 #define SYNC_SHAPED    1              // sync only: ramped OOK edges at -10 dBm

@@ -9,10 +9,12 @@ Transmitters (see cc1101_beacon.ino / cc1101_beacon_avr.ino)
              every 513 bits (~51 ms).
     targets  unmodulated carriers (CW) at fixed offsets from the sync.
              Default plan (869.7-870.0 MHz band):
-                 sync 869.830 MHz, targets 869.730 / 869.905 / 869.955 MHz
-                 = offsets -100, +75, +125 kHz (see --offsets).
-             No 3rd-order intermodulation product (2*f1 - f2) of any two of
-             these four lands within 25 kHz of a target.
+                 sync 869.850 MHz, targets 869.730 / 869.780 / 869.920 / 869.970 MHz
+                 = offsets -120, -70, +70, +120 kHz (see --offsets).
+             Because the plan is symmetric, the intermodulation product
+             2*sync - target of each target lands on the mirrored target's
+             slot. It is harmless while the receiver is not overloaded (keep
+             the gain moderate); such lines are flagged as possible ghosts.
 
 Finding the sync
     A sync candidate must be a strong line whose envelope is keyed AND repeats
@@ -63,14 +65,14 @@ import numpy as np
 # --------------------------------------------------------------------------
 # Defaults
 # --------------------------------------------------------------------------
-CENTER_FREQ = 869.60e6     # Hz (beacons at 869.73-869.955 -> +130..+355 kHz)
+CENTER_FREQ = 869.60e6     # Hz (beacons at 869.73-869.97 -> +130..+370 kHz)
 SAMPLE_RATE = 2.048e6      # Hz
 BLOCK_SIZE = 2 ** 16       # samples per analysis block (32 ms)
 CHUNK_SIZE = 2 ** 14       # samples per USB transfer / file read
 GAIN_DB = 29.7             # fixed, identical on both dongles (never 0 = auto)
 SYNC_BAUD = 9992.6         # PN9 bit rate printed by the sync transmitter
 PN_PERIOD_BITS = 513       # measured repeat length of the CC1101 PN9 test mode
-OFFSETS_KHZ = [-100, 75, 125]        # planned target offsets from the sync
+OFFSETS_KHZ = [-120, -70, 70, 120]   # planned target offsets from the sync
 SPUR_DB = 35.0             # ignore targets this far below the strongest target
 OFFSET_TOL = 15e3          # Hz; crystal errors of the transmitters
 SYNC_BW = 50e3             # Hz; sync band used for the timing measurement
@@ -286,11 +288,12 @@ class SimWorld:
         self.baud = baud
         self.bits = pn9_bits()
         tx = [
-            (869.8300e6 + 2.1e3, 0.30, 0.0, "sync"),     # midway
-            (869.9050e6 - 4.3e3, 0.01, 177.0, "cw"),     # +75 kHz, far away (-30 dB)
-            # spur of that target 3 x 19.43 kHz up: falls in the (empty) +125 window
-            (869.9050e6 - 4.3e3 + 58.3e3, 0.0001, 177.0, "spur"),
-            (869.7300e6 + 6.0e3, 0.08, -60.0, "cw"),     # -100 kHz, closer
+            (869.8500e6 + 2.1e3, 0.30, 0.0, "sync"),     # midway
+            (869.9200e6 - 4.3e3, 0.01, 177.0, "cw"),     # +70 kHz, far away (-30 dB)
+            # spur of that target 2 x 19.43 kHz up: falls in the (empty) +120 window
+            (869.9200e6 - 4.3e3 + 38.9e3, 0.0001, 177.0, "spur"),
+            (869.7300e6 + 6.0e3, 0.08, -60.0, "cw"),     # -120 kHz, closer
+            (869.7800e6 - 2.0e3, 0.04, 95.0, "cw"),      # -70 kHz
         ]
         self.tx = [t for t in tx if sync_on or t[3] != "sync"]
         self.tx_phase = rng.uniform(0, 2 * np.pi, len(self.tx))
@@ -687,7 +690,7 @@ class BlockProcessor:
         for s in slots:
             for f1, l1 in sig:
                 for f2, l2 in sig:
-                    if f1 == f2 or min(l1, l2) < s.level_db + 6:
+                    if f1 == f2 or min(l1, l2) < s.level_db + 20:   # real products are far weaker
                         continue
                     if abs(s.freq_abs - (2 * f1 - f2)) < 2e3:
                         s.ghost = "possible intermod ghost - lower the gain"
@@ -995,8 +998,8 @@ def make_sources(args, realtime_files=False, loop_files=False):
                     return orig()
                 s.get_chunk = chunk
         print("SIMULATION: B starts 13.7 ms late, clocks +12/+11.7 ppm\n"
-              "  true dphi: +177 deg @ sync+75 kHz (weak), -60 deg @ sync-100 kHz;\n"
-              "  sync+125 kHz is off but holds a spur of the +75 kHz target")
+              "  true dphi: -60 deg @ sync-120, +95 deg @ sync-70, +177 deg @ sync+70 kHz (weak);\n"
+              "  sync+120 kHz is off but holds a spur of the +70 kHz target")
     elif args.files:
         a = FileStream(args.files[0], fs, realtime_files, loop_files)
         b = FileStream(args.files[1], fs, realtime_files, loop_files)

@@ -472,8 +472,8 @@ function addObject(type) {
     x: +cx.toFixed(2), y: +cy.toFixed(2) };
   if (type === "transmitter") {
     const used = new Set(objects().filter((q) => q.type === "transmitter").map((q) => q.freq_mhz.toFixed(3)));
-    const plan = [869.730, 869.905, 869.955, 869.780];
-    o.freq_mhz = plan.find((f) => !used.has(f.toFixed(3))) || 869.780;
+    const plan = [869.730, 869.780, 869.920, 869.970];
+    o.freq_mhz = plan.find((f) => !used.has(f.toFixed(3))) || 869.700;
   }
   S.layout.objects.push(o);
   S.selected = o.id;

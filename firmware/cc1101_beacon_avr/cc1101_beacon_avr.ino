@@ -30,8 +30,8 @@
       CSN      D10   (via divider on 5 V boards)
       GDO0     D2    (via divider on 5 V boards; needed on target boards)
 
-  Frequency plan: sync 869.830 MHz, targets 869.730 / 869.905 / 869.955 MHz
-  (sync -100 / +75 / +125 kHz). SYNC_SHAPED ramps the sync's OOK edges
+  Frequency plan: sync 869.850 MHz, targets 869.730 / 869.780 / 869.920 /
+  869.970 MHz (sync -120 / -70 / +70 / +120 kHz). SYNC_SHAPED ramps the sync's OOK edges
   (cleaner spectrum, -10 dBm) - see the ESP32 sketch for details.
 
   Status LED: the built-in LED on D13 (active HIGH), on for 100 ms every
@@ -47,7 +47,7 @@
 
 // ----------------------------------------------------------------- settings
 #define ROLE_SYNC      0              // 1 = sync transmitter, 0 = target (CW)
-#define TX_FREQ_HZ     869905000UL    // carrier frequency, Hz
+#define TX_FREQ_HZ     869920000UL    // carrier frequency, Hz
 #define TX_POWER_DBM   0              // -30, -20, -15, -10, 0, 5, 7 or 10
 #define SYNC_BAUD      10000UL        // PN9 bit rate of the sync
 #define SYNC_SHAPED    1              // sync only: ramped OOK edges at -10 dBm

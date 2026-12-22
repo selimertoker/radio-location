@@ -17,11 +17,11 @@ Put the Pluto's TX antenna midway between the two receiver antennas.
 Requirements: pyadi-iio (import adi), libiio.
 
 Examples
-    python pluto_sync.py                      # 869.830 MHz, TX gain -40 dB
+    python pluto_sync.py                      # 869.850 MHz, TX gain -40 dB
     python pluto_sync.py --gain -30           # more power (max 0 dB)
     python pluto_sync.py --offset -2500       # correct the Pluto's frequency error, Hz
     python pluto_sync.py --uri ip:192.168.2.1 # a specific Pluto
-    python pluto_sync.py --cw --freq 869.780  # plain carrier: use the Pluto as a target
+    python pluto_sync.py --cw --freq 869.920  # plain carrier: use the Pluto as a target
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--uri", default="ip:192.168.2.1",
                    help="Pluto address, e.g. ip:192.168.2.1 or usb:1.5.5")
-    p.add_argument("--freq", type=float, default=869.830, help="carrier frequency, MHz")
+    p.add_argument("--freq", type=float, default=869.850, help="carrier frequency, MHz")
     p.add_argument("--offset", type=float, default=0.0,
                    help="added to the frequency to correct the Pluto's crystal error, Hz")
     p.add_argument("--gain", type=float, default=-40.0,
