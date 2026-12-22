@@ -20,6 +20,12 @@ on the map, the GUI works out where you are and which way you face.
 | 1 × CC1101 + ESP32/Arduino as **sync** | midway between the two antennas |
 | 3 × CC1101 + ESP32/Arduino as **targets** | at fixed places in the room |
 
+**ADALM-Pluto as the sync**: instead of a CC1101, an ADALM-Pluto can be the sync
+transmitter: `python pluto_sync.py` (pyadi-iio). It sends the same 513-bit PN9 on-off
+keyed pattern from its cyclic buffer; see `python pluto_sync.py --help` for power and
+frequency correction. Start with `--gain -40` and raise it until the receiver shows the
+sync clearly without clipping. `--cw` turns it into a plain-carrier target instead.
+
 Firmware: [`firmware/cc1101_beacon`](firmware/cc1101_beacon) (ESP32) and
 [`firmware/cc1101_beacon_avr`](firmware/cc1101_beacon_avr) (Uno / Nano / Mini / Pro Mini,
 wiring and 3.3 V level-shifting notes inside). Set `ROLE_SYNC` and `TX_FREQ_HZ` per board.
