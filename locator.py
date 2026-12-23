@@ -37,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
 import dual_sdr_phase as dsp
+from recorder import Recording
 from solver import (CAL_VERSION, Calibration, Measurement, PoseSolver, angle_curve, average_phases,
                     calibrate, confidence, predict,
                     relative_angles, triangulate, bearing_of)
@@ -63,6 +64,7 @@ def default_layout():
             "level_sigma_db": 8.0,
             "phase_sigma_deg": 25.0,
             "method": "phases",          # bold position: "phases" or "angles"
+            "record_seconds": 6.0,
             "show_other": True,          # draw the other method's position too
         },
         "objects": [
@@ -218,6 +220,8 @@ class App:
         self.status = "Starting"
         self.clients = []
         self.demo = None
+        self.receiver = None              # {streams, fc, fs, gain} once running
+        self.recording = None
 
     # -- layout -------------------------------------------------------------
     def _load(self):
@@ -390,6 +394,7 @@ class App:
                 "mode": self.mode, "status": self.status, "time": now,
                 "sync_ok": summary.get("sync_ok", False), "sync": summary.get("sync"),
                 "clipping": summary.get("clipping", False), "targets": rows,
+                "sync_repeat_ms": summary.get("sync_repeat_ms"),
                 "estimate": est, "average": avg, "method": st["method"],
                 "other": ({k: other[k] for k in ("x", "y", "heading")} if other else None),
                 "traces": [{"x": e["x"], "y": e["y"], "heading": e["heading"],
@@ -450,6 +455,32 @@ class App:
         with self.lock:
             self.estimates.clear()
             self.solver.reset()
+
+    # -- recording --------------------------------------------------------------
+    def record(self, seconds):
+        with self.lock:
+            rx = self.receiver
+            if rx is None:
+                raise ValueError("The demo has no radio samples to record." if self.demo
+                                 else f"The receiver is not running ({self.status}).")
+            if self.recording is not None:
+                raise ValueError("A recording is already running.")
+            info = {"source": self.mode, "gain_db": rx["gain"], "layout": self.get_layout()}
+            self.recording = Recording(rx["streams"], seconds, rx["fc"], rx["fs"], info,
+                                       self._recorded)
+            return {"path": self.recording.path, "seconds": seconds}
+
+    def cancel_recording(self):
+        with self.lock:
+            if self.recording is not None:
+                self.recording.cancel()
+
+    def _recorded(self, result):
+        with self.lock:
+            self.recording = None
+        if result["ok"]:
+            print(f"Recorded {result['seconds']:g} s to {result['path']}")
+        self.broadcast("recorded", result)
 
     # -- clients ----------------------------------------------------------------
     def snapshot(self):
@@ -533,6 +564,11 @@ def make_handler(app):
                 elif path == "/api/clear":
                     app.clear()
                     self._send(200, {"ok": True})
+                elif path == "/api/record":
+                    self._send(200, dict(app.record(float(body.get("seconds", 6))), ok=True))
+                elif path == "/api/record/cancel":
+                    app.cancel_recording()
+                    self._send(200, {"ok": True})
                 elif path == "/api/demo" and app.demo:
                     app.demo.walking = bool(body.get("walking"))
                     self._send(200, {"ok": True})
@@ -601,11 +637,15 @@ def main():
         def measure():
             try:
                 a, b = dsp.make_sources(args, realtime_files=True, loop_files=True)
+                app.receiver = {"streams": (a, b), "fc": fc, "fs": fs,
+                                "gain": args.gain if mode == "live" else None}
                 dsp.run(dsp.Aligner(a, b, fs), fs, fc, args, offsets_hz, sync_hint,
                         on_report=app.handle_report, stop=stop, on_status=app.set_status)
             except Exception as exc:
                 traceback.print_exc()
                 app.set_status(f"Receiver error: {exc}")
+            finally:
+                app.receiver = None
         worker = threading.Thread(target=measure, daemon=True)
     worker.start()
 

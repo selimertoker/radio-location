@@ -90,8 +90,18 @@ CLIP_LEVEL = 0.99          # |I| or |Q| above this counts as clipped
 # --------------------------------------------------------------------------
 # Sample sources: live dongles, rtl_sdr files, simulation
 # --------------------------------------------------------------------------
+def feed_tap(stream, data, first):
+    """Give data to the stream's tap (used by recorder.py), if there is one.
+    first: index of data's first sample since the stream started."""
+    tap = stream.tap                # read once: another thread may clear it
+    if tap is not None:
+        tap(data, first)
+
+
 class RtlSdrStream:
     """One RTL-SDR streaming in a background thread."""
+
+    tap = None                      # function called with every chunk (recorder.py)
 
     def __init__(self, name, fc, fs, gain, ppm=0, device_index=0, serial=None):
         from rtlsdr import RtlSdr
@@ -117,7 +127,9 @@ class RtlSdrStream:
         now = time.monotonic()
         self.count += len(samples)
         self.t0 = min(self.t0, now - self.count / self.fs)
-        self.queue.put(np.asarray(samples, dtype=np.complex64).copy())
+        chunk = np.asarray(samples, dtype=np.complex64).copy()
+        self.queue.put(chunk)
+        feed_tap(self, chunk, self.count - len(chunk))
 
     def _run(self):
         try:
@@ -158,6 +170,8 @@ class FileStream:
     """Replays an rtl_sdr recording (interleaved unsigned 8-bit I/Q).
     realtime: deliver samples at the sample rate; loop: start again at EOF."""
 
+    tap = None
+
     def __init__(self, path, fs=SAMPLE_RATE, realtime=False, loop=False):
         self.path = path
         self.f = open(path, "rb")
@@ -191,6 +205,7 @@ class FileStream:
         if len(raw) < 2:
             raise EOFError(self.path)
         self.count += len(raw) // 2
+        feed_tap(self, raw, self.count - len(raw) // 2)
         raw = raw[: len(raw) // 2 * 2].astype(np.float32)
         return ((raw[0::2] - 127.4) + 1j * (raw[1::2] - 127.4)).astype(np.complex64) / 128
 
@@ -231,6 +246,7 @@ class Aligner:
         self.fs = fs
         self.dropped = 0
         self.realigns = 0
+        self.sync_repeat = None     # seconds, set by acquire()
 
     def start(self):
         for s in self.streams:      # back-to-back to keep the offset small
@@ -319,6 +335,8 @@ class SimStream:
     """One simulated dongle: own crystal error (LO and sample clock), LO phase
     noise, start time and noise."""
 
+    tap = None
+
     def __init__(self, world, dongle, fc, fs, t_start, ppm, rng,
                  noise=0.003, phase_noise=2e-3, timestamp_error=3e-3):
         self.world, self.dongle = world, dongle
@@ -351,7 +369,9 @@ class SimStream:
         x += self.noise * (self.rng.standard_normal(CHUNK_SIZE) +
                            1j * self.rng.standard_normal(CHUNK_SIZE)) / np.sqrt(2)
         self.count += CHUNK_SIZE
-        return x.astype(np.complex64)
+        x = x.astype(np.complex64)
+        feed_tap(self, x, self.count - CHUNK_SIZE)
+        return x
 
 
 # --------------------------------------------------------------------------
@@ -428,6 +448,7 @@ class SyncInfo:
     freq_a: float            # baseband frequency on A, Hz
     freq_b: float
     period: float            # measured PN9 repeat period, samples
+    repeat: float = 0.0      # shortest repeat of the pattern, samples
     delay: float = 0.0       # residual offset after acquisition, samples
 
 
@@ -441,6 +462,16 @@ def acquire(aligner, fs, fc, baud, sync_hint=None, verbose=True):
     clip = max(clip_fraction(xa), clip_fraction(xb))
     if clip > 1e-3:
         print(f"WARNING: {100 * clip:.1f}% of samples clipped - lower the gain.")
+
+    def divisions(ac, period):
+        """How many times the pattern repeats within the expected period (1 if
+        the sync sends the full PN9 pattern)."""
+        n = len(ac)
+        at = lambda lag: ac[int(lag) - 3: int(lag) + 4].max() / (1 - lag / n)
+        for m in range(8, 1, -1):
+            if all(at(period * i / m) > 0.85 * at(period) for i in range(1, m)):
+                return m
+        return 1
 
     def validate(x, name, hint):
         """Return (freq, period, envelope) of the sync on one dongle."""
@@ -466,20 +497,22 @@ def acquire(aligner, fs, fc, baud, sync_hint=None, verbose=True):
                           f"repeat {periodicity:.2f}")
             if mi > 0.2 and periodicity > 0.2:
                 period = k + parabolic(ac[k - 1], ac[k], ac[k + 1])
-                return f, period, e
+                return f, period, e, period / divisions(ac, period)
         if verbose:
             print(f"  dongle {name}: no valid sync. Lines: " + ("; ".join(report) or "none"))
         raise SyncNotFound
 
-    fa, period, ea = validate(xa, "A", sync_hint)
-    fb, _, eb = validate(xb, "B", fa)
+    fa, period, ea, repeat = validate(xa, "A", sync_hint)
+    fb, _, eb, _ = validate(xb, "B", fa)
 
     # Offset between dongles from the envelopes: r[m] = sum ea[n+m] eb[n]
     n = len(ea)
     r = np.fft.irfft(np.fft.rfft(ea, 2 * n) * np.conj(np.fft.rfft(eb, 2 * n)), 2 * n)
-    lags = np.arange(int(pred - period / 2), int(pred + period / 2) + 1)
+    # Every repeat of the pattern matches equally well. The right one is the
+    # one nearest to the offset predicted from the streams' start times.
+    lags = np.arange(int(pred - repeat / 2), int(pred + repeat / 2) + 1)
     lags = lags[np.abs(lags) < n // 2]
-    vals = r[lags % (2 * n)]
+    vals = r[lags % (2 * n)] / (1 - np.abs(lags) / n)        # same weight for all overlaps
     j = int(np.argmax(vals))
     d = int(lags[j])
     quality = vals[j] / (np.median(np.abs(vals)) + 1e-12)
@@ -489,8 +522,13 @@ def acquire(aligner, fs, fc, baud, sync_hint=None, verbose=True):
     print(f"Sync {(fc + fa) / 1e6:.4f} MHz (A) / {(fc + fb) / 1e6:.4f} MHz (B), "
           f"repeat {period / fs * 1e3:.2f} ms = {period / fs * baud:.1f} bits, "
           f"offset B-A {d_end:.1f} samples, peak/median {quality:.0f}")
+    if repeat < 0.8 * period:
+        print(f"WARNING: the sync pattern repeats every {repeat / fs * 1e3:.1f} ms instead of "
+              f"{period / fs * 1e3:.1f} ms, so the dongles can be aligned to the wrong repeat "
+              f"(steady but wrong phases). Restart the updated pluto_sync.py.")
+    aligner.sync_repeat = repeat / fs
     aligner.shift(shift)
-    return SyncInfo(fa, fb, period, d_end - shift)
+    return SyncInfo(fa, fb, period, repeat, d_end - shift)
 
 
 # --------------------------------------------------------------------------
@@ -724,6 +762,7 @@ def summarize(t, results, offsets_khz, aligner, presence):
     out = {"t": t, "blocks": len(results), "dropped": aligner.dropped,
            "realigns": aligner.realigns, "sync_ok": bool(good),
            "clipping": max((r.clipped for r in results), default=0.0) > 1e-3,
+           "sync_repeat_ms": aligner.sync_repeat and aligner.sync_repeat * 1e3,
            "sync": None, "targets": []}
     if not good:
         return out

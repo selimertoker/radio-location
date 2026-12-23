@@ -51,6 +51,7 @@ function connect() {
     updateLive();
     requestDraw();
   });
+  es.addEventListener("recorded", (ev) => recordingDone(JSON.parse(ev.data)));
   es.addEventListener("layout", (ev) => {
     const d = JSON.parse(ev.data);
     if (d.origin === S.client) return;
@@ -602,6 +603,7 @@ function renderPanel() {
     ml.append(row);
   }
   renderSettings();
+  if (document.activeElement !== $("rec-seconds")) $("rec-seconds").value = S.layout.settings.record_seconds;
   renderCalibration();
   renderPanelSelection();
   updateLive();
@@ -740,6 +742,8 @@ function updateLive() {
   }
   // Messages live in a fixed-height box below the panel, so nothing moves.
   const notes = [];
+  if (L.sync_repeat_ms && L.sync_repeat_ms < 40)
+    notes.push(`The sync pattern repeats every ${fmt(L.sync_repeat_ms, 1)} ms instead of 51.3 ms, so the phases can be steady but wrong. Restart the sync with the updated pluto_sync.py.`);
   if (!L.calibrated) notes.push("Not calibrated yet – the position will be off until you calibrate.");
   if (a && L.calibrated && a.rms_deg > 35)
     notes.push(`The phases do not match any position well (${fmt(a.rms_deg, 0)}° rms) – probably reflections or a misplaced transmitter. Do not trust this position.`);
@@ -808,6 +812,36 @@ $("btn-cal").onclick = () => {
     n.close(); end();
   }, 100);
 };
+
+// ---------------------------------------------------------------- recording
+let rec = null;                              // { note, timer } while recording
+$("rec-seconds").onchange = (e) => {
+  const v = Math.min(600, Math.max(1, parseFloat(e.target.value) || 6));
+  e.target.value = v; S.layout.settings.record_seconds = v; saveLayout();
+};
+$("btn-rec").onclick = async () => {
+  const seconds = parseFloat($("rec-seconds").value) || 6, btn = $("btn-rec");
+  btn.disabled = true;
+  try {
+    const r = await api("/api/record", { seconds });
+    const t0 = performance.now();
+    const note = toast(`Recording ${seconds} s`, r.path, { seconds: 0, bar: true,
+      cancel: () => api("/api/record/cancel", {}).catch(() => {}) });
+    btn.classList.add("on");
+    rec = { note, timer: setInterval(() => {
+      const t = Math.min(seconds, (performance.now() - t0) / 1000);
+      note.set(t < seconds ? `Recording – ${Math.ceil(seconds - t)} s left` : "Recording – saving…", r.path);
+      note.progress(t / seconds);
+    }, 100) };
+  } catch (e) { btn.disabled = false; toast("Could not record", e.message, { cls: "bad", seconds: 10 }); }
+};
+function recordingDone(r) {
+  if (rec) { clearInterval(rec.timer); rec.note.close(); rec = null; }
+  $("btn-rec").disabled = false; $("btn-rec").classList.remove("on");
+  if (r.ok) toast("Recording saved", `${r.path} (${fmt(r.megabytes, 0)} MB)`, { cls: "good", seconds: 20 });
+  else if (r.cancelled) toast("Recording cancelled", "Nothing was saved.");
+  else toast("Recording failed", r.error || "unknown error", { cls: "bad", seconds: 15 });
+}
 
 // ---------------------------------------------------------------- start
 new ResizeObserver(resize).observe(canvas);

@@ -24,7 +24,8 @@ on the map, the GUI works out where you are and which way you face.
 transmitter: `python pluto_sync.py` (pyadi-iio). It sends the same 513-bit PN9 on-off
 keyed pattern from its cyclic buffer; see `python pluto_sync.py --help` for power and
 frequency correction. Start with `--gain -40` and raise it until the receiver shows the
-sync clearly without clipping. `--cw` turns it into a plain-carrier target instead.
+sync clearly without clipping. The receiver prints the sync's repeat period at start:
+it should be 51.3 ms (a shorter one can give steady but wrong phases, and is reported). `--cw` turns it into a plain-carrier target instead.
 
 Firmware: [`firmware/cc1101_beacon`](firmware/cc1101_beacon) (ESP32) and
 [`firmware/cc1101_beacon_avr`](firmware/cc1101_beacon_avr) (Uno / Nano / Mini / Pro Mini,
@@ -84,6 +85,11 @@ All options of `dual_sdr_phase.py` (`--gain`, `--offsets`, `--sync-baud`, …) w
    triangle is the angle expected at your calculated position. Click a graph to zoom in.
 6. **Position from** (Settings): *phases + power* or *angles only*. The other method's position
    is drawn in yellow for comparison.
+7. **Record**: saves the raw samples of both dongles for the chosen number of seconds while
+   everything keeps running (8.2 MB per second in total). The folder is named like
+   `/tmp/radio-location_2026-12-24_18-30-05_869.600MHz_2.048Msps_6s` and holds `0.iq`, `1.iq`
+   (same format as `rtl_sdr`) and `info.json` (gain, map, settings, calibration). Most systems
+   empty `/tmp` on restart, so copy recordings you want to keep.
 
 If the estimate jumps to a wrong place, drag **me** roughly to where you are: the solver
 restarts from there.

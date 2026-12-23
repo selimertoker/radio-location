@@ -93,3 +93,9 @@ select { background: var(--bg); color: var(--text); border: 1px solid var(--line
 .badge.bad { color: var(--bad); }
 .tx .vals div .badge { display: inline-block; font-size: 12px; }
 button:disabled { opacity: .5; cursor: default; }
+.rec { display: flex; align-items: center; gap: 5px; color: var(--muted); }
+.rec input { width: 56px; }
+#btn-rec i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--bad); margin-right: 6px; }
+#btn-rec.on i { animation: blink 1s infinite; }
+@keyframes blink { 50% { opacity: .2; } }
+.toast .d { overflow-wrap: anywhere; user-select: text; }

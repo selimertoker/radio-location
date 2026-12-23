@@ -7,7 +7,7 @@ on-off keying with a 513-bit PN9 pattern at 10 kBaud, with ramped edges to keep
 the sidebands low. The receiver recognises the sync by this pattern and uses
 its sidebands to measure the timing offset between the two RTL-SDRs.
 
-The waveform (one full pattern, 51.3 ms) is computed once and played in a
+The waveform (the 51.3 ms pattern, four times) is computed once and played in a
 loop from the Pluto's cyclic transmit buffer, so the timing is exact and no
 CPU is needed while it runs. The baseband signal sits at 0 Hz with the LO on
 the sync frequency, so the Pluto's LO leakage falls on the sync's own carrier.
@@ -94,7 +94,11 @@ def main():
     if args.cw:
         wave = np.ones(int(args.rate // 1000), np.complex64)         # 1 ms of carrier
     else:
-        wave = sync_waveform(args.rate, args.baud, args.ramp)
+        # The pattern is sent 4 times per buffer. In recordings of the first
+        # version (one pattern per buffer) the Pluto only looped the first
+        # quarter of the buffer, so the sync repeated every 12.8 ms instead of
+        # 51.3 ms. This way the first quarter is a complete pattern.
+        wave = np.tile(sync_waveform(args.rate, args.baud, args.ramp), 4)
     iq = wave * (args.level * 2 ** 14)                               # Pluto full scale = 2^14
 
     import adi
