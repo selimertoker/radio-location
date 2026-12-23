@@ -21,13 +21,16 @@ With antennas closer than half a wavelength (17 cm at 869 MHz) the phase
 difference is unambiguous in angle, but a pair of antennas cannot tell
 front from back, and indoors reflections shift the phases by tens of degrees
 from this model even when they are measured to within 1 degree. PoseSolver is
-therefore a grid Bayes filter over (x, y, heading):
-  - phases are trusted to phase_sigma degrees (default 25), not to their
-    measurement noise, and one badly reflected phase can only cost so much;
+therefore a grid search over (x, y, heading) with a realistic error model:
+  - the input is each transmitter's phase averaged over the last second or so
+    (average_phases), with its circular spread;
+  - phases are trusted to phase_sigma degrees (default 25) plus their spread,
+    and one badly reflected phase can only cost so much;
   - received power (mean of both antennas, relative to calibration, 20 dB per
     decade of distance, +/- level_sigma dB) is used alongside the phases;
-  - the belief is carried from one update to the next and spreads at walking
-    speed, so the position moves instead of jumping between poses that fit.
+  - places near the previous position are preferred (about 1 m), so the
+    position does not jump between poses that fit about equally well.
+There is no other smoothing over time: the phase average does that.
 """
 
 from __future__ import annotations
@@ -125,39 +128,34 @@ def relative_angles(dphi_deg, freq, spacing, cal: Calibration):
     return norm(front), norm(back), clipped
 
 
-def _blur(p, axis, sigma_cells, circular=False):
-    """Gaussian-like blur along one axis (repeated 3-point averages)."""
-    n = max(1, int(math.ceil(2 * sigma_cells ** 2)))
-    if p.shape[axis] < 3 or sigma_cells <= 0:
-        return p
-    q = sigma_cells ** 2 / (2 * n)                 # weight of each neighbour
-    for _ in range(n):
-        up, down = np.roll(p, 1, axis), np.roll(p, -1, axis)
-        if not circular:                           # reflect at the walls
-            first = [slice(None)] * p.ndim
-            last = list(first)
-            first[axis], last[axis] = 0, -1
-            up[tuple(first)] = p[tuple(first)]
-            down[tuple(last)] = p[tuple(last)]
-        p = (1 - 2 * q) * p + q * (up + down)
-    return p
+def average_phases(phases_deg, stds_deg):
+    """Mean and spread (degrees) of phases, fitted as a wrapped Gaussian: the
+    mean direction and circular standard deviation, including the spread
+    inside each input. (A plain mean fails at the +/-180 wrap.)"""
+    ph, sd = np.radians(phases_deg), np.radians(stds_deg)
+    z = np.mean(np.exp(1j * ph - sd ** 2 / 2))
+    r = min(max(abs(z), 1e-9), 1.0)
+    return float(np.degrees(np.angle(z))), float(np.degrees(np.sqrt(-2 * np.log(r))))
+
+
+def confidence(residual_deg, spread_deg, phase_sigma=25.0):
+    """0..1 for one phase. Steadiness alone is not enough (a reflected signal
+    is steady and wrong), so disagreement with the position counts as well."""
+    return math.exp(-(residual_deg ** 2 + spread_deg ** 2) / (2 * phase_sigma ** 2))
 
 
 class PoseSolver:
-    """Grid Bayes filter over position and heading (see the module text)."""
+    """Most likely position and heading for one set of averaged phases."""
 
-    WALK = 0.5                 # m per sqrt(s): how fast the position may spread
-    TURN = 45.0                # degrees per sqrt(s)
-    MEMORY = 0.5               # s: updates closer than this are not independent
+    NEAR = 1.0                 # m: preference for the previous position
+    ANYWHERE = 0.02            # weight of the rest of the room (to recover)
     OUTLIER = 0.05             # share of phases / levels that fit nothing
 
     def __init__(self):
         self.reset()
 
     def reset(self):
-        self.belief = None
-        self.key = None
-        self.t = None
+        self.prev = None
 
     def _grid(self, bounds, fixed_heading):
         xmin, xmax, ymin, ymax = bounds
@@ -170,27 +168,20 @@ class PoseSolver:
     def solve(self, meas, bounds, spacing, cal: Calibration, t, prior_xy=None,
               level_sigma=8.0, fixed_heading=None, phase_sigma=25.0):
         """meas: list of Measurement (>= 2). bounds: (xmin, xmax, ymin, ymax).
-        prior_xy: rough position to start from. fixed_heading: if set
+        prior_xy: prefer places near this (default: the previous result). fixed_heading: if set
         (degrees), only x and y are solved for. Returns a dict or None."""
         if len(meas) < 2:
             return None
         xs, ys, hs, step = self._grid(bounds, fixed_heading)
-        key = (tuple(bounds), fixed_heading)
         X, Y = np.meshgrid(xs, ys, indexing="ij")
-        if self.belief is None or key != self.key:
-            b = np.ones((len(xs), len(ys), len(hs)), np.float64)
-            if prior_xy is not None:
-                b *= np.exp(-((X - prior_xy[0]) ** 2 + (Y - prior_xy[1]) ** 2) / 2.0)[..., None]
-            self.belief, self.key, dt = b / b.sum(), key, self.MEMORY
-        else:
-            dt = min(max(t - self.t, 0.02), 5.0)
-            b = _blur(self.belief, 0, self.WALK * math.sqrt(dt) / step)
-            b = _blur(b, 1, self.WALK * math.sqrt(dt) / step)
-            self.belief = _blur(b, 2, self.TURN * math.sqrt(dt) / 7.5, circular=True)
-        self.t = t
+        prior = np.ones(X.shape)
+        near = prior_xy if prior_xy is not None else self.prev
+        if near is not None:
+            d2 = (X - near[0]) ** 2 + (Y - near[1]) ** 2
+            prior = np.exp(-d2 / (2 * self.NEAR ** 2)) + self.ANYWHERE
 
         Ub = unit(baseline_bearing(hs, cal))                           # (Nh, 2)
-        logl = np.zeros(self.belief.shape)
+        logl = np.zeros((len(xs), len(ys), len(hs)))
         for m in meas:
             dx, dy = m.x - X, m.y - Y
             dist = np.hypot(dx, dy)
@@ -206,17 +197,12 @@ class PoseSolver:
                 want = ref[0] - 20 * np.log10(np.maximum(dist, 0.3) / max(ref[1], 0.3))
                 fit = np.exp(-(m.level_db - want) ** 2 / (2 * level_sigma ** 2))
                 logl += np.log((1 - self.OUTLIER) * fit + self.OUTLIER)[..., None]
-        # Reflections are the same from one update to the next, so an update
-        # only counts for the share of new information it brings.
-        post = self.belief * np.exp(min(dt / self.MEMORY, 1.0) * (logl - logl.max()))
-        total = post.sum()
-        if not np.isfinite(total) or total <= 0:
-            self.reset()
-            return None
-        self.belief = post = post / total
+        post = prior[..., None] * np.exp(logl - logl.max())
+        post /= post.sum()
 
         modes = self._modes(post, X, Y, hs)
         x, y, h, share = modes[0]
+        self.prev = (x, y)
         resid = np.degrees(wrap(np.radians([m.dphi_deg for m in meas]) -
                                 predict(x, y, h, meas, spacing, cal)))
         alts = [m for m in modes[1:] if m[3] > 0.25 * share]

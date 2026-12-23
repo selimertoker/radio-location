@@ -73,9 +73,11 @@ All options of `dual_sdr_phase.py` (`--gain`, `--offsets`, `--sync-baud`, …) w
 3. **Calibrate**: drag **me** to where you stand, hold the laptop facing **north (up on
    the map)**, keep still for at least 6 s and press **Calibrate**. This measures the sync's phase
    offset, the antennas' mounting angle and which side dongle 0's antenna is on.
-4. Walk around. Small fading dots are the instant estimates; the bold compass is the
-   average of the last few seconds and points where you face. Other positions that fit
-   the phases equally well are drawn faintly as dashed "also fits" rings.
+4. Walk around. Each transmitter's phase is averaged over the last 1.5 s (*Average phases
+   over*) and the bold compass is the position worked out from those averages. Small fading
+   dots use only the latest phases. Other positions that fit nearly as well are drawn faintly
+   as dashed "also fits" rings. Each transmitter has a **confidence**: high only if its phase
+   is steady *and* agrees with the position (a reflected signal can be steady but wrong).
 
 If the estimate jumps to a wrong place, drag **me** roughly to where you are: the solver
 restarts from there.
@@ -90,11 +92,11 @@ restarts from there.
   loop runs the two dongles' FFTs on a small thread pool (`--threads`, 1 = single
   thread) and a reporter thread hands results to the printer or the GUI, so a slow
   consumer never holds up the measurement. One 32 ms block takes ~10 ms to process.
-* `solver.py` – position and heading. A grid Bayes filter over (x, y, heading): every
-  update compares the measured phases (`2π/λ · (|s−B| − |s−A|) + offset`) and received
-  powers with what each pose predicts. Phases are trusted to ±25° (*Phase trust σ*),
-  because reflections shift them by tens of degrees, and the belief moves at walking
-  speed, so the position does not jump between poses that fit about equally well.
+* `solver.py` – position and heading. Fits each transmitter's recent phases with a wrapped
+  Gaussian (mean and spread), then searches a grid of (x, y, heading) for the pose whose
+  predicted phases (`2π/λ · (|s−B| − |s−A|) + offset`) and powers match best. Phases are
+  trusted to ±25° (*Phase trust σ*) plus their spread, because reflections shift them by
+  tens of degrees, and places near the previous position are preferred.
 * `locator.py` – web server: runs the receiver and solver, stores the map and
   calibration in `layout.json`, streams results to the page (`web/`).
 

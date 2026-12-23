@@ -559,7 +559,7 @@ function renderSettings() {
   add("Room height (m)", num(room, "height", { min: 0.5 }));
   add("Antenna spacing (cm)", num(st, "antenna_spacing_cm", { min: 1, step: "0.5" }));
   add("Sync frequency (MHz)", num(st, "sync_mhz", { step: "0.001" }));
-  add("Average over (s)", num(st, "average_seconds", { min: 0.3, step: "0.5" }));
+  add("Average phases over (s)", num(st, "average_seconds", { min: 0.3, step: "0.5" }));
   add("Trace length (s)", num(st, "trace_seconds", { min: 1, step: "1" }));
   add("Power weight σ (dB, 0 = off)", num(st, "level_sigma_db", { min: 0, step: "1" }));
   add("Phase trust σ (°)", num(st, "phase_sigma_deg", { min: 3, step: "5" }));
@@ -580,6 +580,12 @@ function renderCalibration() {
     `dongle 0 antenna on the ${c.a_left ? "left" : "right"}<br>Fit residuals: ${res || "–"}`;
 }
 
+function confBadge(c) {
+  if (c === undefined || c === null) return "–";
+  const cls = c >= 0.6 ? "" : c >= 0.25 ? "warn" : "bad";
+  return `<span class="badge ${cls}" title="How steady the phase is and how well it agrees with the position">${fmt(100 * c, 0)}%</span>`;
+}
+
 function updateLive() {
   const L = S.live;
   if (!L || !S.layout) return;
@@ -597,8 +603,8 @@ function updateLive() {
     pose.innerHTML =
       `<span class="k">heading</span><span class="big">${fmt(a.heading, 0)}° ${compass(a.heading)}</span>` +
       `<span class="k">position</span><span class="big">${fmt(a.x, 2)}, ${fmt(a.y, 2)} m</span>` +
-      `<span class="k">instant</span><span>${e ? `${fmt(e.x, 2)}, ${fmt(e.y, 2)} m · ${fmt(e.heading, 0)}° · fit ${fmt(e.rms_deg)}° rms` : "–"}</span>` +
-      `<span class="k">averaged</span><span>${a.n} estimates (${fmt(S.layout.settings.average_seconds, 1)} s)</span>`;
+      `<span class="k">instant</span><span>${e ? `${fmt(e.x, 2)}, ${fmt(e.y, 2)} m · ${fmt(e.heading, 0)}° · fit ${fmt(a.rms_deg)}° rms` : "–"}</span>` +
+      `<span class="k">confidence</span><span>${confBadge(a.confidence)} phases averaged over ${fmt(S.layout.settings.average_seconds, 1)} s</span>`;
   } else {
     pose.innerHTML = `<span class="k">position</span><span>waiting for ≥ 2 transmitters…</span>`;
   }
@@ -607,8 +613,8 @@ function updateLive() {
   if (a && a.alternatives > 1)
     notes.push(`${a.alternatives} different positions fit the phases (the others are drawn faintly as "also fits"); showing the one closest to your previous position. ` +
       `If it is wrong, drag <b>me</b> to roughly where you are to restart from there.`);
-  if (e && L.calibrated && e.rms_deg > 35)
-    notes.push(`The phases do not match any position well (${fmt(e.rms_deg, 0)}° rms) – probably reflections or a misplaced transmitter. Do not trust this position.`);
+  if (a && L.calibrated && a.rms_deg > 35)
+    notes.push(`The phases do not match any position well (${fmt(a.rms_deg, 0)}° rms) – probably reflections or a misplaced transmitter. Do not trust this position.`);
   if (S.layout.settings.heading_locked) notes.push(`Heading locked to ${fmt(S.layout.settings.locked_heading_deg, 0)}° – solving for position only.`);
   note.innerHTML = notes.join("<br>");
   note.className = `note ${notes.length ? "warn" : ""}`;
@@ -627,6 +633,7 @@ function updateLive() {
       `<div><span>frequency</span>${fmt(t.freq / 1e6, 4)} MHz</div>` +
       `<div><span>slot</span>sync${signed(t.slot_khz, 0)} kHz</div>` +
       `<div><span>fit residual</span>${t.residual_deg === undefined ? "–" : signed(t.residual_deg) + "°"}</div>` +
+      `<div><span>confidence</span>${confBadge(t.confidence)}</div>` +
       (t.ghost ? `<div><span>warning</span><span class="badge bad">intermod?</span></div>` : "");
   }
   const s = L.sync;

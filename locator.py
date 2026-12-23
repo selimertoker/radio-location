@@ -37,7 +37,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
 import dual_sdr_phase as dsp
-from solver import (CAL_VERSION, Calibration, Measurement, PoseSolver, calibrate, predict,
+from solver import (CAL_VERSION, Calibration, Measurement, PoseSolver, average_phases,
+                    calibrate, confidence, predict,
                     relative_angles, bearing_of)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -53,7 +54,8 @@ def default_layout():
         "settings": {
             "antenna_spacing_cm": 14.0,
             "sync_mhz": 869.850,
-            "average_seconds": 3.0,
+            "average_seconds": 1.5,
+            "averaging": "phases",
             "trace_seconds": 20.0,
             "heading_locked": False,
             "locked_heading_deg": 0.0,
@@ -129,13 +131,6 @@ def _json_default(o):
 
 def to_json(data):
     return json.dumps(data, default=_json_default)
-
-
-def circ_mean_deg(values, weights=None):
-    z = np.exp(1j * np.radians(values))
-    m = np.average(z, weights=weights)
-    r = min(abs(m), 1.0)
-    return float(np.degrees(np.angle(m))), float(np.degrees(np.sqrt(-2 * np.log(r)))) if r > 0 else 180.0
 
 
 # --------------------------------------------------------------------------
@@ -231,6 +226,9 @@ class App:
                 lay.update({k: v for k, v in saved.items() if k != "settings"})
                 lay["settings"].update(saved.get("settings", {}))
                 lay["plan"] = saved.get("plan", 1)
+                old = saved.get("settings", {})
+                if "averaging" not in old and old.get("average_seconds") == 3.0:
+                    lay["settings"]["average_seconds"] = 1.5   # old default, averaged positions
                 changes = migrate_layout(lay)
                 if changes:
                     print("Updated the saved layout to the new frequency plan:\n  " +
@@ -306,10 +304,7 @@ class App:
                     per.setdefault(o["id"], (o, []))[1].append(tg)
         meas = []
         for oid, (o, tgs) in per.items():
-            ph = [t["dphi_deg"] for t in tgs]
-            w = [1 / max(t["std_deg"], 1.0) ** 2 for t in tgs]
-            mean, spread = circ_mean_deg(ph, w)
-            std = max(spread, min(t["std_deg"] for t in tgs) / math.sqrt(len(tgs)))
+            mean, std = average_phases([t["dphi_deg"] for t in tgs], [t["std_deg"] for t in tgs])
             meas.append(Measurement(oid, o["x"], o["y"], float(np.mean([t["freq"] for t in tgs])),
                                     mean, std, float(np.mean([t["power_db"] for t in tgs]))))
         return meas
@@ -329,29 +324,35 @@ class App:
                 self.reports.popleft()
             cal = self.calibration()
             spacing = st["antenna_spacing_cm"] / 100
-            meas = self._measurements([summary])
+            window = [s for t, s in self.reports if now - t <= st["average_seconds"]] or [summary]
+            meas = self._measurements(window)          # phases averaged per transmitter
+            now_meas = self._measurements([summary])
             room = self.layout["room"]
             bounds = (-0.5, room["width"] + 0.5, -0.5, room["height"] + 0.5)
             me = next(o for o in self.layout["objects"] if o["type"] == "laptop")
-            est = None
+            opts = dict(level_sigma=st["level_sigma_db"], phase_sigma=st["phase_sigma_deg"],
+                        fixed_heading=st["locked_heading_deg"] if st["heading_locked"] else None)
+            # Bold position: from the averaged phases. Fading dots: from the
+            # latest phases alone, near the bold position.
+            avg = est = None
             if len(meas) >= 2:
-                est = self.solver.solve(
-                    meas, bounds, spacing, cal, now, prior_xy=(me["x"], me["y"]),
-                    level_sigma=st["level_sigma_db"], phase_sigma=st["phase_sigma_deg"],
-                    fixed_heading=st["locked_heading_deg"] if st["heading_locked"] else None)
+                start = None if self.solver.prev else (me["x"], me["y"])
+                avg = self.solver.solve(meas, bounds, spacing, cal, now, prior_xy=start, **opts)
+            if avg and len(now_meas) >= 2:
+                est = PoseSolver().solve(now_meas, bounds, spacing, cal, now,
+                                         prior_xy=(avg["x"], avg["y"]), **opts)
             if est:
+                est["alternative_poses"] = avg["alternative_poses"]
                 self.estimates.append(est)
             while self.estimates and now - self.estimates[0]["t"] > st["trace_seconds"]:
                 self.estimates.popleft()
-
-            recent = [e for e in self.estimates if now - e["t"] <= st["average_seconds"]]
-            avg = None
-            if recent:
-                hd, _ = circ_mean_deg([e["heading"] for e in recent])
-                avg = {"x": float(np.mean([e["x"] for e in recent])),
-                       "y": float(np.mean([e["y"] for e in recent])),
-                       "heading": hd % 360, "n": len(recent),
-                       "alternatives": recent[-1]["alternatives"]}
+            by_id = {m.name: m for m in meas}
+            conf = {}
+            if avg:
+                avg["n"] = len(window)
+                conf = {k: confidence(r, by_id[k].std_deg, st["phase_sigma_deg"])
+                        for k, r in avg["residuals_deg"].items()}
+                avg["confidence"] = sum(conf.values()) / len(conf)
 
             rows = []
             for o, tg in self._matches(summary):
@@ -359,12 +360,13 @@ class App:
                        "slot_khz": round((o["freq_mhz"] - st["sync_mhz"]) * 1000),
                        "present": bool(tg and tg.get("present"))}
                 if row["present"]:
-                    front, back, clipped = relative_angles(tg["dphi_deg"], tg["freq"], spacing, cal)
-                    row.update(freq=tg["freq"], level_db=tg["level_db"], dphi_deg=tg["dphi_deg"],
-                               std_deg=tg["std_deg"], ghost=tg.get("ghost", False),
+                    m = by_id[o["id"]]
+                    front, back, clipped = relative_angles(m.dphi_deg, m.freq, spacing, cal)
+                    row.update(freq=tg["freq"], level_db=tg["level_db"], dphi_deg=m.dphi_deg,
+                               std_deg=m.std_deg, confidence=conf.get(o["id"]), ghost=tg.get("ghost", False),
                                rel_front=front, rel_back=back, rel_clipped=clipped)
-                    if est and o["id"] in est["residuals_deg"]:
-                        row["residual_deg"] = est["residuals_deg"][o["id"]]
+                    if avg and o["id"] in avg["residuals_deg"]:
+                        row["residual_deg"] = avg["residuals_deg"][o["id"]]
                 elif tg:
                     row.update(seen=tg.get("seen"), of=tg.get("of"))
                 rows.append(row)
