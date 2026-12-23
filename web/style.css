@@ -72,3 +72,4 @@ input[type=text]:focus, input[type=number]:focus { outline: none; border-color: 
 .badge { font-size: 11px; padding: 0 5px; border-radius: 3px; background: var(--bg); color: var(--muted); }
 .badge.warn { color: var(--warn); }
 .badge.bad { color: var(--bad); }
+.tx .vals div .badge { display: inline-block; font-size: 12px; }
