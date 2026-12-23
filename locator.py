@@ -37,13 +37,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
 import dual_sdr_phase as dsp
-from solver import (CAL_VERSION, Calibration, Measurement, PoseSolver, average_phases,
+from solver import (CAL_VERSION, Calibration, Measurement, PoseSolver, angle_curve, average_phases,
                     calibrate, confidence, predict,
-                    relative_angles, bearing_of)
+                    relative_angles, triangulate, bearing_of)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 SLOT_TOL_KHZ = 15.0
+DOT_SECONDS = 5.0                # angle measurements shown in the panel's graphs
 CALIBRATION_SECONDS = 6.0        # measurements averaged by the Calibrate button
 
 
@@ -61,6 +62,8 @@ def default_layout():
             "locked_heading_deg": 0.0,
             "level_sigma_db": 8.0,
             "phase_sigma_deg": 25.0,
+            "method": "phases",          # bold position: "phases" or "angles"
+            "show_other": True,          # draw the other method's position too
         },
         "objects": [
             {"id": "me", "type": "laptop", "name": "me", "x": w / 2, "y": h / 2},
@@ -334,13 +337,21 @@ class App:
                         fixed_heading=st["locked_heading_deg"] if st["heading_locked"] else None)
             # Bold position: from the averaged phases. Fading dots: from the
             # latest phases alone, near the bold position.
-            avg = est = None
+            avg = est = other = None
+            by_phase = by_angle = None
+            tri = dict(fixed_heading=opts["fixed_heading"], phase_sigma=opts["phase_sigma"])
             if len(meas) >= 2:
                 start = None if self.solver.prev else (me["x"], me["y"])
-                avg = self.solver.solve(meas, bounds, spacing, cal, now, prior_xy=start, **opts)
-            if avg and len(now_meas) >= 2:
-                est = PoseSolver().solve(now_meas, bounds, spacing, cal, now,
-                                         prior_xy=(avg["x"], avg["y"]), **opts)
+                by_phase = self.solver.solve(meas, bounds, spacing, cal, now, prior_xy=start, **opts)
+                by_angle = self._angle_pose(meas, bounds, spacing, cal, now, tri)
+            if st["method"] == "angles":
+                avg, other = by_angle, by_phase
+                est = self._angle_pose(now_meas, bounds, spacing, cal, now, tri) if avg else None
+            else:
+                avg, other = by_phase, by_angle
+                if avg and len(now_meas) >= 2:
+                    est = PoseSolver().solve(now_meas, bounds, spacing, cal, now,
+                                             prior_xy=(avg["x"], avg["y"]), **opts)
             if est:
                 est["alternative_poses"] = avg["alternative_poses"]
                 self.estimates.append(est)
@@ -354,19 +365,23 @@ class App:
                         for k, r in avg["residuals_deg"].items()}
                 avg["confidence"] = sum(conf.values()) / len(conf)
 
+            dots = self._angle_dots(now, spacing, cal)
             rows = []
             for o, tg in self._matches(summary):
                 row = {"id": o["id"], "name": o["name"], "nominal_mhz": o["freq_mhz"],
                        "slot_khz": round((o["freq_mhz"] - st["sync_mhz"]) * 1000),
-                       "present": bool(tg and tg.get("present"))}
+                       "present": bool(tg and tg.get("present")), "dots": dots.get(o["id"], [])}
                 if row["present"]:
                     m = by_id[o["id"]]
                     front, back, clipped = relative_angles(m.dphi_deg, m.freq, spacing, cal)
                     row.update(freq=tg["freq"], level_db=tg["level_db"], dphi_deg=m.dphi_deg,
                                std_deg=m.std_deg, confidence=conf.get(o["id"]), ghost=tg.get("ghost", False),
-                               rel_front=front, rel_back=back, rel_clipped=clipped)
+                               rel_front=front, rel_back=back, rel_clipped=clipped,
+                               curve=angle_curve(m.dphi_deg, m.std_deg, m.freq, spacing, cal))
                     if avg and o["id"] in avg["residuals_deg"]:
                         row["residual_deg"] = avg["residuals_deg"][o["id"]]
+                        row["expected_front"] = relative_angles(
+                            m.dphi_deg - row["residual_deg"], m.freq, spacing, cal)[0]
                 elif tg:
                     row.update(seen=tg.get("seen"), of=tg.get("of"))
                 rows.append(row)
@@ -375,7 +390,8 @@ class App:
                 "mode": self.mode, "status": self.status, "time": now,
                 "sync_ok": summary.get("sync_ok", False), "sync": summary.get("sync"),
                 "clipping": summary.get("clipping", False), "targets": rows,
-                "estimate": est, "average": avg,
+                "estimate": est, "average": avg, "method": st["method"],
+                "other": ({k: other[k] for k in ("x", "y", "heading")} if other else None),
                 "traces": [{"x": e["x"], "y": e["y"], "heading": e["heading"],
                             "age": now - e["t"], "alts": e.get("alternative_poses", [])}
                            for e in self.estimates],
@@ -384,6 +400,30 @@ class App:
                          if self.demo else None),
             }
         self.broadcast("state", self.live)
+
+    @staticmethod
+    def _angle_pose(meas, bounds, spacing, cal, now, tri):
+        """triangulate(), with the phase residuals the rest of the GUI uses."""
+        p = triangulate(meas, bounds, spacing, cal, **tri)
+        if p:
+            pred = predict(p["x"], p["y"], p["heading"], meas, spacing, cal)
+            res = {m.name: float((m.dphi_deg - math.degrees(q) + 180) % 360 - 180)
+                   for m, q in zip(meas, pred)}
+            p.update(t=now, residuals_deg=res,
+                     rms_deg=math.sqrt(sum(r * r for r in res.values()) / len(res)))
+        return p
+
+    def _angle_dots(self, now, spacing, cal):
+        """Recent single measurements per transmitter: [[front angle, age, clipped]]."""
+        out = {}
+        for t, s in self.reports:
+            if now - t > DOT_SECONDS:
+                continue
+            for o, tg in self._matches(s):
+                if tg and tg.get("present"):
+                    a, _, clip = relative_angles(tg["dphi_deg"], tg["freq"], spacing, cal)
+                    out.setdefault(o["id"], []).append([round(a, 2), round(now - t, 2), clip])
+        return out
 
     # -- calibration ------------------------------------------------------------
     def calibrate(self):

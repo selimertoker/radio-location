@@ -128,6 +128,24 @@ def relative_angles(dphi_deg, freq, spacing, cal: Calibration):
     return norm(front), norm(back), clipped
 
 
+def angle_curve(mean_deg, std_deg, freq, spacing, cal: Calibration, n=41):
+    """The Gaussian fitted to the phase, drawn over the front angle:
+    [[angle, height 0..1], ...]. It is a slightly skewed bell, because
+    angle = asin(phase) stretches towards +/-90 degrees."""
+    kd = math.degrees(2 * np.pi * freq / C_LIGHT * spacing)
+    centre = math.degrees(float(wrap(math.radians(mean_deg - cal.phase_offset_deg))))
+    std = max(std_deg, 0.3)
+    s = (centre + np.linspace(-4, 4, n) * std) / kd
+    z = np.linspace(-4, 4, n)[np.abs(s) < 1]
+    s = s[np.abs(s) < 1]
+    if len(s) < 2:
+        return []
+    height = np.exp(-z ** 2 / 2) * np.sqrt(1 - s ** 2)       # density per degree of angle
+    a = cal.mount_deg - np.degrees(np.arcsin(s)) * (1 if cal.a_left else -1)
+    order = np.argsort(a)
+    return [[round(float(a[i]), 2), round(float(height[i] / height.max()), 3)] for i in order]
+
+
 def average_phases(phases_deg, stds_deg):
     """Mean and spread (degrees) of phases, fitted as a wrapped Gaussian: the
     mean direction and circular standard deviation, including the spread
@@ -234,6 +252,78 @@ class PoseSolver:
                         float(np.degrees(np.angle(z)) % 360), share))
             left[np.hypot(X - X[i, j], Y - Y[i, j]) <= 1.5 * radius] = 0
         return sorted(out, key=lambda m: -m[3])
+
+
+def triangulate(meas, bounds, spacing, cal: Calibration, fixed_heading=None,
+                phase_sigma=25.0):
+    """Position and heading from the angles alone (no power, no previous
+    position), the classic resection problem.
+
+    Each angle puts you somewhere on a line through its transmitter, whose
+    direction is heading + angle. For every heading (1 degree steps) and
+    every front/back choice, the point closest to all lines is a small linear
+    least-squares problem. The choice whose lines meet best, with every
+    transmitter on the correct side, wins. With 4 or more transmitters it
+    also tries leaving one out, so one bad angle cannot spoil the result.
+    Needs 3 transmitters (2 if fixed_heading is set). Returns a dict or None."""
+    n = len(meas)
+    if n < (3 if fixed_heading is None else 2):
+        return None
+    ang = [relative_angles(m.dphi_deg, m.freq, spacing, cal) for m in meas]
+    fb = np.radians([[a[0], a[1]] for a in ang])                         # (n, 2)
+    # An angle error is a phase error / slope; the slope vanishes at +/-90.
+    kd = np.array([2 * np.pi * m.freq / C_LIGHT * spacing for m in meas])
+    slope = np.maximum(np.abs(np.cos(fb[:, 0] - math.radians(cal.mount_deg))), 0.25)
+    sig = np.radians([math.hypot(phase_sigma, m.std_deg) for m in meas]) / (kd * slope)
+
+    hs = np.radians(np.arange(0, 360, 1.0) if fixed_heading is None else [float(fixed_heading)])
+    picks = np.array([[(c >> i) & 1 for i in range(n)] for c in range(2 ** n)])
+    rel = fb[np.arange(n), picks]                                        # (C, n)
+    use = [np.ones(n)]
+    if n >= (4 if fixed_heading is None else 3):
+        use += [1 - np.eye(n)[i] for i in range(n)]
+    use = np.array(use)[None, None]                                      # (1, 1, U, n)
+    b = (hs[:, None, None] + rel[None])[:, :, None, :]                   # (H, C, 1, n)
+    nx, ny = np.cos(b), -np.sin(b)                                       # normals of the lines
+    sx, sy = np.array([m.x for m in meas]), np.array([m.y for m in meas])
+    off = nx * sx + ny * sy
+    r = np.ones(np.broadcast_shapes(b.shape, use.shape)) * 2.0
+    for _ in range(3):                                                   # weights need the distances
+        w = use / (sig * np.maximum(r, 0.3)) ** 2
+        a11, a22, a12 = (w * nx * nx).sum(-1), (w * ny * ny).sum(-1), (w * nx * ny).sum(-1)
+        c1, c2 = (w * nx * off).sum(-1), (w * ny * off).sum(-1)
+        det = a11 * a22 - a12 ** 2
+        parallel = det < 1e-6 * (a11 + a22) ** 2                         # lines never meet
+        det = np.where(parallel, 1.0, det)
+        x = np.where(parallel, 1e6, (a22 * c1 - a12 * c2) / det)
+        y = np.where(parallel, 1e6, (a11 * c2 - a12 * c1) / det)
+        dx, dy = sx - x[..., None], sy - y[..., None]
+        r = np.hypot(dx, dy)
+    err = wrap(np.arctan2(dx, dy) - b)
+    cost = -np.log(0.95 * np.exp(-(err / sig) ** 2 / 2) + 0.05).sum(-1)
+    xmin, xmax, ymin, ymax = bounds
+    cost = np.where((x >= xmin) & (x <= xmax) & (y >= ymin) & (y <= ymax), cost, np.inf)
+
+    # Best solution, then clearly different places that fit nearly as well.
+    out = []
+    for i in np.argsort(cost, axis=None)[:3000]:
+        h, c, u = np.unravel_index(i, cost.shape)
+        if not np.isfinite(cost[h, c, u]) or (out and cost[h, c, u] > out[0]["cost"] + 1.0):
+            break
+        px, py = float(x[h, c, u]), float(y[h, c, u])
+        if all(math.hypot(px - o["x"], py - o["y"]) > 0.6 for o in out):
+            out.append({"x": px, "y": py, "heading": float(np.degrees(hs[h]) % 360),
+                        "cost": float(cost[h, c, u]), "err": np.degrees(err[h, c, u])})
+        if len(out) == 4:
+            break
+    if not out:
+        return None
+    best = out[0]
+    return {"x": best["x"], "y": best["y"], "heading": best["heading"], "n_tx": n,
+            "angle_errors_deg": {m.name: float(e) for m, e in zip(meas, best["err"])},
+            "rms_angle_deg": float(np.sqrt(np.mean(best["err"] ** 2))),
+            "alternatives": len(out),
+            "alternative_poses": [{k: o[k] for k in ("x", "y", "heading")} for o in out[1:]]}
 
 
 def calibrate(x, y, meas, spacing, heading=0.0, fit_mount=True, max_mount=25.0):

@@ -71,13 +71,19 @@ All options of `dual_sdr_phase.py` (`--gain`, `--offsets`, `--sync-baud`, …) w
    select it and press *Del* to delete it. Hover over or drag any object (or hover over
    *you*) to see the distance and bearing to everything else.
 3. **Calibrate**: drag **me** to where you stand, hold the laptop facing **north (up on
-   the map)**, keep still for at least 6 s and press **Calibrate**. This measures the sync's phase
-   offset, the antennas' mounting angle and which side dongle 0's antenna is on.
+   the map)**, press **Calibrate** and stand still until the 6 s countdown ends. This measures
+   the sync's phase offset, the antennas' mounting angle and which side dongle 0's antenna is on.
 4. Walk around. Each transmitter's phase is averaged over the last 1.5 s (*Average phases
    over*) and the bold compass is the position worked out from those averages. Small fading
    dots use only the latest phases. Other positions that fit nearly as well are drawn faintly
    as dashed "also fits" rings. Each transmitter has a **confidence**: high only if its phase
    is steady *and* agrees with the position (a reflected signal can be steady but wrong).
+5. **Angle graphs**: each transmitter has a graph of its angle from straight ahead (left −,
+   right +; the mirrored angle behind you looks the same). Dots are the last 5 s of
+   measurements (red rings: phase out of range), the curve is the fitted Gaussian and the blue
+   triangle is the angle expected at your calculated position. Click a graph to zoom in.
+6. **Position from** (Settings): *phases + power* or *angles only*. The other method's position
+   is drawn in yellow for comparison.
 
 If the estimate jumps to a wrong place, drag **me** roughly to where you are: the solver
 restarts from there.
@@ -97,6 +103,10 @@ restarts from there.
   predicted phases (`2π/λ · (|s−B| − |s−A|) + offset`) and powers match best. Phases are
   trusted to ±25° (*Phase trust σ*) plus their spread, because reflections shift them by
   tens of degrees, and places near the previous position are preferred.
+  `triangulate()` is the second method: angles only, no power and no previous position. Each
+  angle gives a line through its transmitter; for every heading and front/back choice it
+  finds the point closest to all lines and keeps the best. With 4 transmitters and exact
+  angles the answer is the true position, but it reacts more strongly to wrong angles.
 * `locator.py` – web server: runs the receiver and solver, stores the map and
   calibration in `layout.json`, streams results to the page (`web/`).
 

@@ -7,7 +7,7 @@ const S = {
   layout: null, live: null, mode: "", status: "",
   client: Math.random().toString(36).slice(2),
   view: { scale: 60, ox: 0, oy: 0 },           // px per metre, screen pos of world origin
-  hover: null, selected: null, drag: null, pan: null, dirty: true, lastLayoutSend: 0,
+  hover: null, selected: null, drag: null, pan: null, dirty: true, lastLayoutSend: 0, zoomed: new Set(),
 };
 const $ = (id) => document.getElementById(id);
 const canvas = $("canvas"), ctx = canvas.getContext("2d");
@@ -95,6 +95,7 @@ function draw() {
   for (const o of objects()) if (o.type === "transmitter") drawTransmitter(o);
   for (const o of objects()) if (o.type === "laptop") drawLaptop(o);
   drawDemoTruth();
+  drawOther();
   drawYou();
   drawNorth(W);
   drawScaleBar();
@@ -290,6 +291,20 @@ function drawYou() {
   label(`you · ${fmt(a.heading, 0)}° ${compass(a.heading)}`, sx, sy + R + 18, "#9fc9ff");
 }
 
+function drawOther() {
+  // The position from the method that is not selected in the settings.
+  const o = S.live && S.live.other;
+  if (!o || S.layout.settings.show_other === false) return;
+  const [sx, sy] = toScreen(o.x, o.y), hr = o.heading * Math.PI / 180;
+  ctx.save();
+  ctx.globalAlpha = 0.8; ctx.strokeStyle = "#f0b440"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(sx, sy, 9, 0, 2 * Math.PI); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + 19 * Math.sin(hr), sy - 19 * Math.cos(hr)); ctx.stroke();
+  ctx.fillStyle = "#f0b440"; ctx.font = "10px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "top";
+  ctx.fillText(S.live.method === "angles" ? "phases + power" : "angles only", sx, sy + 13);
+  ctx.restore();
+}
+
 function drawDemoTruth() {
   const d = S.live && S.live.demo && S.live.demo.truth;
   if (!d) return;
@@ -309,21 +324,63 @@ function hoverPoint() {
   return objects().find((o) => o.id === S.hover.id) || null;
 }
 
+/* Do segments ab and cd cross? (Sharing an end point does not count.) */
+function crosses(a, b, c, d) {
+  const side = (p, q, t) => (q.x - p.x) * (t.y - p.y) - (q.y - p.y) * (t.x - p.x);
+  const same = (p, q) => Math.hypot(p.x - q.x, p.y - q.y) < 1e-6;
+  if (same(a, c) || same(a, d) || same(b, c) || same(b, d)) return false;
+  return side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0;
+}
+
+/* Does the line ab run (almost) through c, so that it would hide other lines? */
+function passesThrough(a, b, c) {
+  const L2 = (b.x - a.x) ** 2 + (b.y - a.y) ** 2;
+  if (L2 < 1e-9) return true;
+  const u = ((c.x - a.x) * (b.x - a.x) + (c.y - a.y) * (b.y - a.y)) / L2;
+  if (u <= 0.02 || u >= 0.98) return false;
+  return Math.hypot(a.x + u * (b.x - a.x) - c.x, a.y + u * (b.y - a.y) - c.y) * S.view.scale < 14;
+}
+
+/* Lines between the other objects: shortest first, keeping only those that
+   cross neither the hovered object's lines nor a line already kept. */
+function neighbourLines(h, others) {
+  const pairs = [];
+  others.forEach((a, i) => others.slice(i + 1).forEach((b) => pairs.push([a, b, Math.hypot(a.x - b.x, a.y - b.y)])));
+  pairs.sort((p, q) => p[2] - q[2]);
+  const kept = others.map((o) => [h, o]), out = [];
+  for (const [a, b, d] of pairs) {
+    if (d < 0.01 || kept.some(([c, e]) => crosses(a, b, c, e))) continue;
+    if ([h, ...others].some((c) => c !== a && c !== b && passesThrough(a, b, c))) continue;
+    kept.push([a, b]); out.push([a, b]);
+  }
+  return out;
+}
+
 function drawHoverLines() {
   const h = hoverPoint();
   if (!h) return;
-  ctx.save();
-  ctx.setLineDash([5, 5]); ctx.lineWidth = 1; ctx.strokeStyle = "rgba(221,227,234,.35)";
-  for (const o of objects()) {
-    if (o.id === h.id) continue;
-    const [ax, ay] = toScreen(h.x, h.y), [bx, by] = toScreen(o.x, o.y);
+  const others = objects().filter((o) => o.id !== h.id);
+  // Label positions already taken: [x, y, width]; starts with the object icons.
+  const used = objects().map((o) => [...toScreen(o.x, o.y), 28]);
+  const line = (a, b, main) => {
+    const [ax, ay] = toScreen(a.x, a.y), [bx, by] = toScreen(b.x, b.y);
+    ctx.setLineDash(main ? [5, 5] : [2, 5]); ctx.lineWidth = 1;
+    ctx.strokeStyle = main ? "rgba(221,227,234,.45)" : "rgba(138,148,163,.4)";
     ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
-    const d = Math.hypot(o.x - h.x, o.y - h.y);
-    ctx.font = "11px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    const t = `${fmt(d, 2)} m`, w = ctx.measureText(t).width, mx = (ax + bx) / 2, my = (ay + by) / 2;
-    ctx.fillStyle = "rgba(19,22,27,.8)"; ctx.fillRect(mx - w / 2 - 3, my - 8, w + 6, 16);
-    ctx.fillStyle = "#c3cbd6"; ctx.fillText(t, mx, my);
-  }
+    ctx.font = main ? "11px system-ui" : "10px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    const t = `${fmt(Math.hypot(a.x - b.x, a.y - b.y), 2)} m`, w = ctx.measureText(t).width + 6;
+    // First free spot along the line, so that labels do not cover each other.
+    const spots = [0.5, 0.4, 0.6, 0.3, 0.7].map((u) => [ax + u * (bx - ax), ay + u * (by - ay)]);
+    const free = ([x, y]) => used.every((q) => Math.abs(q[0] - x) > (q[2] + w) / 2 || Math.abs(q[1] - y) > 16);
+    const p = spots.find(free) || (main ? spots[0] : null);
+    if (!p) return;
+    used.push([p[0], p[1], w]);
+    ctx.fillStyle = "rgba(19,22,27,.8)"; ctx.fillRect(p[0] - w / 2, p[1] - 8, w, 16);
+    ctx.fillStyle = main ? "#dde3ea" : "#8a94a3"; ctx.fillText(t, p[0], p[1]);
+  };
+  ctx.save();
+  for (const o of others) line(h, o, true);
+  for (const [a, b] of neighbourLines(h, others)) line(a, b, false);
   ctx.restore();
 }
 
@@ -513,7 +570,16 @@ function renderPanel() {
     del.onclick = () => deleteObject(o.id);
     head.append(sw, name, freq, document.createTextNode("MHz"), del);
     const vals = document.createElement("div"); vals.className = "vals"; vals.id = `vals-${o.id}`;
-    box.append(head, vals);
+    const graph = document.createElement("canvas"); graph.className = "angle"; graph.id = `angle-${o.id}`;
+    graph.title = "Angle from straight ahead (left - / right +). Dots: last 5 s of measurements. Curve: fitted Gaussian. " +
+      "Triangle: the angle expected at your calculated position. Click to zoom.";
+    graph.classList.toggle("zoomed", S.zoomed.has(o.id));
+    graph.onclick = () => {
+      if (!S.zoomed.delete(o.id)) S.zoomed.add(o.id);
+      graph.classList.toggle("zoomed", S.zoomed.has(o.id));
+      updateLive();
+    };
+    box.append(head, vals, graph);
     box.addEventListener("mouseenter", () => { S.hover = { id: o.id }; requestDraw(); });
     box.addEventListener("mouseleave", () => { S.hover = null; requestDraw(); });
     list.append(box);
@@ -559,6 +625,11 @@ function renderSettings() {
   add("Room height (m)", num(room, "height", { min: 0.5 }));
   add("Antenna spacing (cm)", num(st, "antenna_spacing_cm", { min: 1, step: "0.5" }));
   add("Sync frequency (MHz)", num(st, "sync_mhz", { step: "0.001" }));
+  const sel = document.createElement("select");
+  for (const [v, t] of [["phases", "phases + power"], ["angles", "angles only"]]) sel.add(new Option(t, v, false, st.method === v));
+  sel.onchange = () => { st.method = sel.value; saveLayout(); };
+  add("Position from", sel);
+  add("Show the other method", input("checkbox", st.show_other !== false, (el) => { st.show_other = el.checked; saveLayout(); requestDraw(); }));
   add("Average phases over (s)", num(st, "average_seconds", { min: 0.3, step: "0.5" }));
   add("Trace length (s)", num(st, "trace_seconds", { min: 1, step: "1" }));
   add("Power weight σ (dB, 0 = off)", num(st, "level_sigma_db", { min: 0, step: "1" }));
@@ -586,6 +657,64 @@ function confBadge(c) {
   return `<span class="badge ${cls}" title="How steady the phase is and how well it agrees with the position">${fmt(100 * c, 0)}%</span>`;
 }
 
+/* Thin angle graph: fading dots = single measurements, curve = the Gaussian
+   fitted over the averaging time, triangle = angle expected at your position. */
+function drawAngle(t) {
+  const cv = $(`angle-${t.id}`), o = objects().find((q) => q.id === t.id);
+  if (!cv || !o) return;
+  const W = cv.clientWidth, H = cv.clientHeight, dpr = window.devicePixelRatio || 1;
+  if (!W) return;
+  if (cv.width !== Math.round(W * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  const g = cv.getContext("2d"), base = H - 14, zoomed = S.zoomed.has(t.id) && t.present;
+  const mid = zoomed ? Math.round(t.rel_front / 5) * 5 : 0, half = zoomed ? 10 : 90, m = 10;
+  const X = (a) => m + (a - mid + half) / (2 * half) * (W - 2 * m), inside = (a) => Math.abs(a - mid) <= half + 0.01;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  g.font = "10px system-ui"; g.textBaseline = "top"; g.textAlign = "center";
+  for (let a = mid - half; a <= mid + half; a += zoomed ? 5 : 30) {
+    g.strokeStyle = a === 0 ? "#5c6776" : "#2f3540"; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(X(a), 3); g.lineTo(X(a), base); g.stroke();
+    g.fillStyle = "#8a94a3"; g.fillText(`${a}°`, X(a), base + 3);
+  }
+  g.strokeStyle = "#5c6776"; g.beginPath(); g.moveTo(m, base); g.lineTo(W - m, base); g.stroke();
+  const c = txColor(o), pts = (t.curve || []).filter((p) => inside(p[0]));
+  if (pts.length > 1) {
+    g.beginPath(); g.moveTo(X(pts[0][0]), base);
+    for (const [a, h] of pts) g.lineTo(X(a), base - h * (base - 5));
+    g.lineTo(X(pts[pts.length - 1][0]), base); g.closePath();
+    g.globalAlpha = 0.25; g.fillStyle = c; g.fill();
+    g.globalAlpha = 1; g.strokeStyle = c; g.lineWidth = 1.3; g.stroke();
+  }
+  for (const [a, age, clipped] of t.dots || []) {
+    const q = Math.max(-90, Math.min(90, a));
+    if (!inside(q)) continue;
+    g.globalAlpha = Math.max(0.08, 1 - age / 5);
+    g.beginPath(); g.arc(X(q), base - 7, 2.6, 0, 2 * Math.PI);
+    if (clipped) { g.strokeStyle = "#ef5b5b"; g.lineWidth = 1.2; g.stroke(); } else { g.fillStyle = "#fff"; g.fill(); }
+  }
+  g.globalAlpha = 1;
+  if (t.present && t.expected_front !== undefined && inside(t.expected_front)) {
+    const x = X(t.expected_front);
+    g.fillStyle = "#4ea1ff"; g.beginPath(); g.moveTo(x - 4, 0); g.lineTo(x + 4, 0); g.lineTo(x, 7); g.closePath(); g.fill();
+  }
+}
+
+/* Notification over the map. Returns { update, close }. */
+function toast(title, detail = "", { cls = "", seconds = 6, cancel = null, bar = false } = {}) {
+  const el = document.createElement("div");
+  el.className = `toast ${cls}`;
+  el.innerHTML = `<div class="t"><span></span></div><div class="d"></div>${bar ? '<div class="bar"><i></i></div>' : ""}`;
+  const set = (a, b) => { el.querySelector(".t span").textContent = a; el.querySelector(".d").textContent = b; };
+  const close = () => el.remove();
+  set(title, detail);
+  const btn = document.createElement("button"); btn.className = "small"; btn.textContent = cancel ? "Cancel" : "✕";
+  btn.onclick = () => { close(); if (cancel) cancel(); };
+  el.querySelector(".t").append(btn);
+  $("toasts").append(el);
+  if (seconds) setTimeout(close, seconds * 1000);
+  return { set, close, progress: (f) => { el.querySelector(".bar i").style.width = `${100 * f}%`; } };
+}
+
 function updateLive() {
   const L = S.live;
   if (!L || !S.layout) return;
@@ -598,7 +727,7 @@ function updateLive() {
   if (L.demo) $("chk-walk").checked = L.demo.walking;
 
   // pose
-  const a = L.average, e = L.estimate, pose = $("pose"), note = $("pose-note");
+  const a = L.average, e = L.estimate, pose = $("pose");
   if (a) {
     pose.innerHTML =
       `<span class="k">heading</span><span class="big">${fmt(a.heading, 0)}° ${compass(a.heading)}</span>` +
@@ -606,25 +735,34 @@ function updateLive() {
       `<span class="k">instant</span><span>${e ? `${fmt(e.x, 2)}, ${fmt(e.y, 2)} m · ${fmt(e.heading, 0)}° · fit ${fmt(a.rms_deg)}° rms` : "–"}</span>` +
       `<span class="k">confidence</span><span>${confBadge(a.confidence)} phases averaged over ${fmt(S.layout.settings.average_seconds, 1)} s</span>`;
   } else {
-    pose.innerHTML = `<span class="k">position</span><span>waiting for ≥ 2 transmitters…</span>`;
+    pose.innerHTML = `<span class="k">heading</span><span class="big">–</span><span class="k">position</span><span class="big">–</span>` +
+      `<span class="k">instant</span><span>–</span><span class="k">confidence</span><span>waiting for transmitters…</span>`;
   }
+  // Messages live in a fixed-height box below the panel, so nothing moves.
   const notes = [];
   if (!L.calibrated) notes.push("Not calibrated yet – the position will be off until you calibrate.");
-  if (a && a.alternatives > 1)
-    notes.push(`${a.alternatives} different positions fit the phases (the others are drawn faintly as "also fits"); showing the one closest to your previous position. ` +
-      `If it is wrong, drag <b>me</b> to roughly where you are to restart from there.`);
   if (a && L.calibrated && a.rms_deg > 35)
     notes.push(`The phases do not match any position well (${fmt(a.rms_deg, 0)}° rms) – probably reflections or a misplaced transmitter. Do not trust this position.`);
-  if (S.layout.settings.heading_locked) notes.push(`Heading locked to ${fmt(S.layout.settings.locked_heading_deg, 0)}° – solving for position only.`);
-  note.innerHTML = notes.join("<br>");
-  note.className = `note ${notes.length ? "warn" : ""}`;
+  if (a && a.alternatives > 1)
+    notes.push(`${a.alternatives} positions fit about equally well (others: "also fits").` +
+      (L.method === "angles" ? "" : " If the wrong one is shown, drag <b>me</b> to where you are."));
+  const locked = S.layout.settings.heading_locked ? `<div>Heading locked to ${fmt(S.layout.settings.locked_heading_deg, 0)}°.</div>` : "";
+  const html = notes.map((t) => `<div class="warn">${t}</div>`).join("") + locked || "<div>No warnings.</div>";
+  if ($("messages").dataset.html !== html) { $("messages").innerHTML = html; $("messages").dataset.html = html; }
 
   // transmitters
   for (const t of L.targets || []) {
     const el = $(`vals-${t.id}`), box = $(`tx-${t.id}`);
     if (!el) continue;
     box.classList.toggle("off", !t.present);
-    if (!t.present) { el.innerHTML = `<div><span>status</span>not seen${t.of ? ` (${t.seen}/${t.of})` : ""}</div><div><span>slot</span>sync${signed(t.slot_khz, 0)} kHz</div>`; continue; }
+    drawAngle(t);
+    const cell = (k, v) => `<div><span>${k}</span>${v}</div>`;
+    if (!t.present) {
+      el.innerHTML = cell("phase Δφ", "–") + cell("angle (front / back)", "–") + cell("power", "–") + cell("frequency", "–") +
+        cell("slot", `sync${signed(t.slot_khz, 0)} kHz`) + cell("fit residual", "–") +
+        cell("confidence", `<span class="badge">not seen${t.of ? ` ${t.seen}/${t.of}` : ""}</span>`);
+      continue;
+    }
     const rel = t.rel_clipped ? "out of range" : `${signed(t.rel_front, 0)}° / ${signed(t.rel_back, 0)}°`;
     el.innerHTML =
       `<div><span>phase Δφ</span>${signed(t.dphi_deg)}° ± ${fmt(t.std_deg)}</div>` +
@@ -645,19 +783,30 @@ function updateLive() {
 $("btn-marker").onclick = () => addObject("marker");
 $("btn-tx").onclick = () => addObject("transmitter");
 $("btn-fit").onclick = fitView;
-$("btn-clear").onclick = () => api("/api/clear", {}).catch((e) => alert(e.message));
-$("chk-walk").onchange = (e) => api("/api/demo", { walking: e.target.checked }).catch((err) => alert(err.message));
-$("btn-cal").onclick = async () => {
-  const me = objects().find((o) => o.type === "laptop");
-  if (!confirm(`Calibrate now?\n\nYou should be standing at "${me.name}" (${fmt(me.x, 2)}, ${fmt(me.y, 2)} m) ` +
-    `facing north (up on the map), and have stood still for at least 6 seconds.`)) return;
-  try {
-    const r = await api("/api/calibrate", {});
-    const c = r.calibration;
-    const res = Object.entries(c.residuals_deg).map(([k, v]) => `  ${c.names[k] || k}: ${signed(v)}°`).join("\n");
-    alert(`Calibrated from ${c.n_tx} transmitters (${c.n_reports} reports).\n\nPhase offset ${signed(c.phase_offset_deg)}°\n` +
-      `Antenna mount ${signed(c.mount_deg)}°\nDongle 0 antenna on the ${c.a_left ? "left" : "right"}\n\nFit residuals:\n${res}`);
-  } catch (e) { alert(`Calibration failed: ${e.message}`); }
+$("btn-clear").onclick = () => api("/api/clear", {}).catch((e) => toast("Could not clear the traces", e.message, { cls: "bad" }));
+$("chk-walk").onchange = (e) => api("/api/demo", { walking: e.target.checked }).catch((err) => toast("Demo error", err.message, { cls: "bad" }));
+const CAL_SECONDS = 6;                      // same as CALIBRATION_SECONDS in locator.py
+$("btn-cal").onclick = () => {
+  const me = objects().find((o) => o.type === "laptop"), btn = $("btn-cal"), t0 = performance.now();
+  const where = `At "${me.name}" (${fmt(me.x, 2)}, ${fmt(me.y, 2)} m), facing north (up on the map).`;
+  const end = () => { clearInterval(timer); btn.disabled = false; };
+  btn.disabled = true;
+  const n = toast(`Stand still for ${CAL_SECONDS} seconds`, where, { seconds: 0, bar: true, cancel: () => end() });
+  const timer = setInterval(async () => {
+    const t = (performance.now() - t0) / 1000, left = Math.ceil(CAL_SECONDS - t);
+    n.progress(Math.min(1, t / CAL_SECONDS));
+    if (left > 0) { n.set(`Stand still for ${left} second${left === 1 ? "" : "s"}`, where); return; }
+    clearInterval(timer);
+    try {
+      const c = (await api("/api/calibrate", {})).calibration;
+      const worst = Math.max(...Object.values(c.residuals_deg).map(Math.abs));
+      const info = `${c.n_tx} transmitters, phase offset ${signed(c.phase_offset_deg, 0)}°, largest mismatch ${fmt(worst, 0)}°.`;
+      if (c.n_tx < 3) toast("Calibrated, but with too few transmitters", `${info} Use at least 3.`, { cls: "warn", seconds: 12 });
+      else if (worst > 30) toast("Calibrated, but the phases disagree", `${info} Check the positions on the map, or try another spot.`, { cls: "warn", seconds: 12 });
+      else toast("Calibration complete", info, { cls: "good" });
+    } catch (e) { toast("Calibration failed", e.message, { cls: "bad", seconds: 12 }); }
+    n.close(); end();
+  }, 100);
 };
 
 // ---------------------------------------------------------------- start
