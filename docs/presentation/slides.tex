@@ -12,6 +12,9 @@
 % ---- look ------------------------------------------------------------------
 \definecolor{ink}{HTML}{191919}
 \definecolor{soft}{HTML}{5F5F5F}
+\definecolor{yellowA}{HTML}{D9980F}
+\definecolor{blueL}{HTML}{84B9F3}
+\definecolor{yellowL}{HTML}{F2C14E}
 \definecolor{rule}{HTML}{D9D9D9}
 \definecolor{blueA}{HTML}{257DE0}
 \definecolor{orangeA}{HTML}{F47230}
@@ -63,8 +66,8 @@
       \begin{tikzpicture}[x=11.5mm,y=11.5mm]
         \draw[rule,step=1] (0,0) grid (6,4);
         \draw[soft,thick] (0,0) rectangle (6,4);
-        \coordinate (me) at (2.6,1.25);
-        \foreach \x/\y/\n in {0.7/3.0/3,2.2/3.25/4,3.9/3.15/1,5.3/2.8/2}{
+        \coordinate (me) at (2.5,1.25);
+        \foreach \x/\y/\n in {1/3/3,2/3/4,3/3/1,4/3/2}{
           \draw[blueA,densely dashed] (me) -- (\x,\y);
           \node[tx] at (\x,\y) {};
           \node[lbl,above=0.8mm] at (\x,\y) {TX \n};}
@@ -85,12 +88,38 @@
       \end{itemize}
     \end{column}
   \end{columns}
-  \note{\textbf{About 40 seconds.}\par\medskip
+  \note{\textbf{About 30 seconds.}\par\medskip
     I put four small transmitters at places I know. Each one sends a plain tone, all close
     to 869 megahertz but at slightly different frequencies, so I can tell them apart.\par\medskip
-    On the laptop there are two receivers with antennas 14 centimetres apart, and a fifth
-    transmitter between them, called the sync. I will come back to why it is needed.\par\medskip
+    On the laptop there are two receivers with antennas 14 centimetres apart, and a fifth transmitter between them, called the sync.\par\medskip
     The result is my position and heading, live on a map.}
+\end{frame}
+
+% ---------------------------------------------------------------- hardware
+\begin{frame}{The hardware: small radio modules and an ice cream box}
+  \vspace{1mm}
+  \begin{columns}[T]
+    \begin{column}{0.45\textwidth}
+      \includegraphics[width=\linewidth]{photo-transmitters.jpg}\\[2mm]
+      {\small\textbf{Transmitters.} CC1101 radio modules with an ESP32 (left) or an Arduino (right).}
+    \end{column}
+    \begin{column}{0.45\textwidth}
+      \begin{tikzpicture}
+        \node[inner sep=0pt,anchor=north west] (p) at (0,0) {\includegraphics[width=\linewidth]{photo-receiver.jpg}};
+        \begin{scope}[shift={(p.north west)},x={(p.north east)},y={($(p.north west)-(p.south west)$)}]
+          \node[fill=blueA,text=white,rounded corners=0.8mm,inner sep=1mm,font=\scriptsize\bfseries] at (0.135,-0.29) {receive};
+          \node[fill=orangeA,text=ink,rounded corners=0.8mm,inner sep=1mm,font=\scriptsize\bfseries] at (0.365,-0.36) {sync};
+          \node[fill=blueA,text=white,rounded corners=0.8mm,inner sep=1mm,font=\scriptsize\bfseries] at (0.655,-0.53) {receive};
+        \end{scope}
+      \end{tikzpicture}\\[2mm]
+      {\small\textbf{Receiver.} Two RTL-SDRs, and an ADALM-Pluto that sends the sync.}
+    \end{column}
+  \end{columns}
+  \note{\textbf{About 20 seconds.}\par\medskip
+    On the left are two of the four transmitters.\par\medskip
+    On the right is the receiver. The two outer antennas belong to the two receivers, and the
+    middle one sends the sync signal. The ice cream box keeps all three antennas in place, which
+    matters because the calibration only holds while they do not move.}
 \end{frame}
 
 % ---------------------------------------------------------------- 3
@@ -129,11 +158,11 @@
       \textbf{Catch:} $150^\circ$, behind me, gives the same phase. One transmitter is not enough.
     \end{column}
   \end{columns}
-  \note{\textbf{About 45 seconds.}\par\medskip
+  \note{\textbf{About 35 seconds.}\par\medskip
     If a transmitter is off to one side, its wave travels a bit further to one of the
     antennas. That extra distance is d times sine theta, and I measure it as a phase
     difference.\par\medskip
-    For example, 73 degrees of phase means the transmitter is 30 degrees off to the side.\par\medskip
+    
     But a transmitter behind me at the mirrored angle gives exactly the same phase. That is
     one reason I need several transmitters.}
 \end{frame}
@@ -165,13 +194,12 @@
       phases steady to about $1^\circ$ while I stand still.
     \end{column}
   \end{columns}
-  \note{\textbf{About 45 seconds.} Good moment to show the signals live.\par\medskip
+  \note{\textbf{About 40 seconds.} Good moment to show the signals live.\par\medskip
     The two receivers are not connected, so each has its own clock and the raw phase
     difference is meaningless.\par\medskip
     The sync solves this. It sits at a fixed place between the antennas, so any change in its
     phase difference must come from the clocks. I subtract it from every transmitter.\par\medskip
-    It also switches on and off in a known pattern, which lets me line up both recordings.
-    That has to be very exact: half a microsecond already costs up to 21 degrees.\par\medskip
+    It also switches on and off in a known pattern, which lets me line up both recordings very exactly.\par\medskip
     In the end the phases are steady to about one degree.}
 \end{frame}
 
@@ -201,59 +229,47 @@
   \raggedright
   For each 10\,cm grid point: which phases and powers \emph{should} I measure there?
   Compare with the real ones, and prefer places near my last position.
-  \note{\textbf{About 50 seconds.}\par\medskip
+  \note{\textbf{About 45 seconds.}\par\medskip
     To get a position, the program goes through every point in the room and asks: if I were
     here, what phases and signal powers would I measure? The better the match, the higher the
     score.\par\medskip
     These maps are from a real recording. The orange ring is where I really was.\par\medskip
-    With phases alone, more than one area fits, and the best one is wrong. Power
-    alone gives a rough area. Together, and preferring places near my last position, only one
-    spot remains, 15 centimetres from the truth.}
+    With phases alone, more than one area fits, and the best one is wrong. Power alone gives a rough area. Together, only one spot remains, 15 centimetres from the truth.}
 \end{frame}
 
 % ---------------------------------------------------------------- 6
+\newcommand{\guimap}[5]{% file, title, blue error, yellow error, labels (map coordinates in metres)
+  \begin{minipage}[t]{0.32\textwidth}\centering
+    {\small\bfseries\strut #2}\\[0.5mm]
+    \begin{tikzpicture}[x=8.9mm,y=8.9mm]
+      \node[inner sep=0pt,anchor=north west] at (0.45,6.05) {\includegraphics[width=44.5mm]{#1}};
+      \tikzset{every node/.style={font=\scriptsize\bfseries,text=white,inner sep=0.4mm}}
+      #5
+    \end{tikzpicture}\\[1mm]
+    {\small \tikz[baseline=-0.6ex]{\draw[blueA,line width=0.5mm] (0,0) circle (1.1mm);} \textbf{#3}\quad
+      \tikz[baseline=-0.6ex]{\draw[yellowA,line width=0.5mm] (0,0) circle (1.1mm);} #4\strut}
+  \end{minipage}}
 \begin{frame}{Within 16\,cm at two spots, 1.2\,m off at the third}
-  \begin{columns}[c]
-    \begin{column}{0.54\textwidth}
-      \begin{tikzpicture}[x=13mm,y=13mm]
-        \draw[rule,step=1] (0.4,2.2) grid (5.4,6.0);
-        \foreach \x/\n in {1/3,2/4,3/1,4/2}{\node[tx] at (\x,4) {}; \node[lbl,anchor=south west,xshift=0.6mm] at (\x,4) {TX \n};}
-        \draw[orangeA,thick] (2,3)--(2.11,2.47) (2,3.5)--(1.12,5.40) (3,3.5)--(5.09,5.80);
-        \draw[blueA,thick] (2,3)--(1.94,2.85) (2,3.5)--(2.13,3.43) (3,3.5)--(2.64,4.66);
-        \foreach \x/\y in {2.11/2.47,1.12/5.40,5.09/5.80} \fill[orangeA,draw=white] (\x-0.075,\y-0.075) rectangle +(0.15,0.15);
-        \foreach \x/\y in {1.94/2.85,2.13/3.43,2.64/4.66} \fill[blueA,draw=white] (\x,\y) circle (1.2mm);
-        \foreach \x/\y/\n/\p in {2/3/A/right,2/3.5/B/left,3/3.5/C/right}{
-          \draw[ink,line width=0.5mm] (\x,\y) circle (1.7mm); \node[font=\small\bfseries,\p=1.8mm] at (\x,\y) {\n};}
-        \draw[soft,|-|] (0.5,2.05) -- node[below,lbl] {1\,m} (1.5,2.05);
-      \end{tikzpicture}
-    \end{column}
-    \begin{column}{0.42\textwidth}
-      \small
-      \begin{tabular}{@{}lrr@{}}
-        \toprule
-        Error & \tikz\fill[blueA] (0,0) circle (1mm); Phases & \tikz\fill[orangeA] (0,0) rectangle (0.18,0.18); Angles\\
-        at spot & + power & only\\
-        \midrule
-        A\,* & 0.16\,m & 0.54\,m\\
-        B & 0.15\,m & 2.10\,m\\
-        C & 1.21\,m & 3.10\,m\\
-        \bottomrule
-      \end{tabular}
+  \guimap{map-A.png}{A (calibrated here)}{0.16\,m}{0.54\,m}{%
+    \node[anchor=west] at (2.3,3.15) {true}; \node[anchor=east,text=blueL] at (1.6,2.85) {result};
+    \node[anchor=west,text=yellowL] at (2.45,2.5) {angles only};}\hfill
+  \guimap{map-B.png}{B}{0.15\,m}{2.10\,m}{%
+    \node[anchor=east] at (1.75,3.4) {true}; \node[anchor=west,text=blueL] at (2.5,3.4) {result};
+    \node[anchor=west,text=yellowL] at (1.3,5.42) {angles only};}\hfill
+  \guimap{map-C.png}{C}{1.21\,m}{3.10\,m}{%
+    \node[anchor=west] at (3.2,3.4) {true}; \node[anchor=west,text=blueL] at (3.0,4.7) {result};
+    \node[anchor=east,text=yellowL] at (4.9,5.8) {angles only};}
 
-      \vspace{1mm}
-      {\footnotesize\soft{* calibrated at this spot}}
+  \vspace{1.5mm}
+  {\footnotesize\soft{My program's live map, replaying three real recordings. Numbers: error of the result and of angles only.}}
 
-      \vspace{3mm}
-      \textbf{Why C fails:} the transmitters are in one line, so a place behind the line looks
-      almost the same as its mirror image in front.
-
-      \vspace{3mm}
-      \soft{Black rings: where I really was. I always faced north.}
-    \end{column}
-  \end{columns}
-  \note{\textbf{About 50 seconds.}\par\medskip
-    I tested three spots, always facing north. Blue is my final method, orange is classic
-    triangulation from the angles only.\par\medskip
+  \vspace{3mm}
+  \textbf{Why C fails:} the transmitters are in one line, so a place behind the line looks almost the
+  same as its mirror image in front.
+  \note{\textbf{About 45 seconds.}\par\medskip
+    I tested three spots, always facing north. The laptop
+    symbol is where I was, the blue compass is my final method, and the small yellow circle is
+    classic triangulation from the angles only.\par\medskip
     At A and B the error is about 15 centimetres. A is the calibration spot, so B is the
     fairer test.\par\medskip
     At C it is 1.2 metres off, and it ends up on the other side of the transmitters. They
@@ -291,12 +307,12 @@
       direction to a degree or so of phase. Indoors, the walls, the furniture and I decide how
       accurate the position is.};
   \end{tikzpicture}
-  \note{\textbf{About 35 seconds.}\par\medskip
+  \note{\textbf{About 30 seconds.}\par\medskip
     The measurement itself is good: one degree of noise. But the phases can be a hundred
     degrees away from what the geometry says, and they stay there. That points to reflections,
     from walls, furniture, probably a radiator, and from me: the position moves when I walk
     around the laptop.\par\medskip
-    Next I would spread the transmitters around the room and add a third antenna.\par\medskip
+    Next I would spread the transmitters around the room.\par\medskip
     Thank you. The equations are in the appendix if you have questions.}
 \end{frame}
 
@@ -444,6 +460,74 @@
       Limiting the map to my side of the transmitters changes the errors to 0.15, 0.11 and 0.33\,m.
     \end{column}
   \end{columns}
+\end{frame}
+
+\begin{frame}{A8\quad All three spots on one map}
+  \begin{columns}[c]
+    \begin{column}{0.54\textwidth}
+      \begin{tikzpicture}[x=13mm,y=13mm]
+        \draw[rule,step=1] (0.4,2.2) grid (5.4,6.0);
+        \foreach \x/\n in {1/3,2/4,3/1,4/2}{\node[tx] at (\x,4) {}; \node[lbl,anchor=south west,xshift=0.6mm] at (\x,4) {TX \n};}
+        \draw[orangeA,thick] (2,3)--(2.11,2.47) (2,3.5)--(1.12,5.40) (3,3.5)--(5.09,5.80);
+        \draw[blueA,thick] (2,3)--(1.94,2.85) (2,3.5)--(2.13,3.43) (3,3.5)--(2.64,4.66);
+        \foreach \x/\y in {2.11/2.47,1.12/5.40,5.09/5.80} \fill[orangeA,draw=white] (\x-0.075,\y-0.075) rectangle +(0.15,0.15);
+        \foreach \x/\y in {1.94/2.85,2.13/3.43,2.64/4.66} \fill[blueA,draw=white] (\x,\y) circle (1.2mm);
+        \foreach \x/\y/\n/\p in {2/3/A/right,2/3.5/B/left,3/3.5/C/right}{
+          \draw[ink,line width=0.5mm] (\x,\y) circle (1.7mm); \node[font=\small\bfseries,\p=1.8mm] at (\x,\y) {\n};}
+        \draw[soft,|-|] (0.5,2.05) -- node[below,lbl] {1\,m} (1.5,2.05);
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{0.42\textwidth}
+      \small
+      \begin{tabular}{@{}lrr@{}}
+        \toprule
+        Error & \tikz\fill[blueA] (0,0) circle (1mm); Phases & \tikz\fill[orangeA] (0,0) rectangle (0.18,0.18); Angles\\
+        at spot & + power & only\\
+        \midrule
+        A\,* & 0.16\,m & 0.54\,m\\
+        B & 0.15\,m & 2.10\,m\\
+        C & 1.21\,m & 3.10\,m\\
+        \bottomrule
+      \end{tabular}
+
+      \vspace{1mm}
+      {\footnotesize\soft{* calibrated at this spot}}
+
+      \vspace{3mm}
+      \textbf{Why C fails:} the transmitters are in one line, so a place behind the line looks
+      almost the same as its mirror image in front.
+
+      \vspace{3mm}
+      \soft{Black rings: where I really was. I always faced north.}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{A9\quad Full program window, spot A}
+  \centering
+  \vspace{1.5mm}
+  \includegraphics[width=0.76\textwidth]{gui-A.png}
+
+  \vspace{1mm}
+  {\footnotesize\soft{Curves: measured angles. Blue triangles: the angles expected at the calculated position.}}
+\end{frame}
+
+\begin{frame}{A10\quad Full program window, spot B}
+  \centering
+  \vspace{1.5mm}
+  \includegraphics[width=0.76\textwidth]{gui-B.png}
+
+  \vspace{1mm}
+  {\footnotesize\soft{The position is right, but the program warns that the phases do not fit the geometry well.}}
+\end{frame}
+
+\begin{frame}{A11\quad Full program window, spot C}
+  \centering
+  \vspace{1.5mm}
+  \includegraphics[width=0.76\textwidth]{gui-C.png}
+
+  \vspace{1mm}
+  {\footnotesize\soft{The position is wrong, and the program warns not to trust it.}}
 \end{frame}
 
 \end{document}
