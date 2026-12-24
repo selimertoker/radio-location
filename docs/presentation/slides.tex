@@ -1,0 +1,449 @@
+% Build:            latexmk -pdf slides.tex
+% With speaker notes: latexmk -pdf -jobname=slides-with-notes -pdflatex='pdflatex %O "\def\shownotes{1}\input{%S}"' slides.tex
+\documentclass[aspectratio=169,11pt]{beamer}
+\ifdefined\shownotes\setbeameroption{show notes}\fi
+
+\usepackage[T1]{fontenc}
+\usepackage[scaled=0.95]{helvet}
+\usepackage{amsmath,booktabs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,calc,positioning}
+
+% ---- look ------------------------------------------------------------------
+\definecolor{ink}{HTML}{191919}
+\definecolor{soft}{HTML}{5F5F5F}
+\definecolor{rule}{HTML}{D9D9D9}
+\definecolor{blueA}{HTML}{257DE0}
+\definecolor{orangeA}{HTML}{F47230}
+\definecolor{pale}{HTML}{F3F6FA}
+\setbeamercolor{normal text}{fg=ink}
+\setbeamercolor{frametitle}{fg=ink}
+\setbeamercolor{structure}{fg=blueA}
+\setbeamercolor{itemize item}{fg=blueA}
+\setbeamerfont{frametitle}{size=\Large,series=\bfseries}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{itemize item}{\small\raisebox{0.15ex}{\textbullet}}
+\setbeamersize{text margin left=9mm,text margin right=9mm}
+\setbeamertemplate{frametitle}{\vspace{5mm}\insertframetitle\par\vspace{-1mm}}
+\setbeamertemplate{footline}{\hfill\color{soft}\footnotesize\insertframenumber\hspace{9mm}\vspace{4mm}}
+\newcommand{\soft}[1]{{\color{soft}#1}}
+\tikzset{
+  tx/.style={circle,draw=ink,fill=ink,inner sep=0pt,minimum size=2.6mm},
+  box/.style={draw=rule,fill=pale,rounded corners=1.5mm,align=center,inner sep=2.2mm,font=\small},
+  flow/.style={-{Stealth[length=2.2mm]},thick,color=soft},
+  lbl/.style={font=\footnotesize,align=center},
+}
+
+\title{Finding my position indoors with two cheap radio receivers}
+\subtitle{Phase differences, a sync transmitter and a map}
+% \author{Your name}
+\date{}
+
+\begin{document}
+
+% ---------------------------------------------------------------- 1
+{\setbeamertemplate{footline}{}
+\begin{frame}
+  \vspace{17mm}
+  {\huge\bfseries Finding my position indoors\\[1mm] with two cheap radio receivers\par}
+  \vspace{6mm}
+  {\large\soft{Phase differences, a sync transmitter and a map}\par}
+  \vspace{16mm}
+  \insertauthor\par
+  {\small\soft{github.com/selimertoker/radio-location}}
+  \note{\textbf{About 15 seconds.}\par\medskip
+    GPS does not work well indoors. This project finds where I am in a room, using two
+    cheap USB radio receivers on my laptop and a few small transmitters.}
+\end{frame}}
+
+% ---------------------------------------------------------------- 2
+\begin{frame}{Four known transmitters, one laptop at an unknown place}
+  \begin{columns}[c]
+    \begin{column}{0.52\textwidth}
+      \begin{tikzpicture}[x=11.5mm,y=11.5mm]
+        \draw[rule,step=1] (0,0) grid (6,4);
+        \draw[soft,thick] (0,0) rectangle (6,4);
+        \coordinate (me) at (2.6,1.25);
+        \foreach \x/\y/\n in {0.7/3.0/3,2.2/3.25/4,3.9/3.15/1,5.3/2.8/2}{
+          \draw[blueA,densely dashed] (me) -- (\x,\y);
+          \node[tx] at (\x,\y) {};
+          \node[lbl,above=0.8mm] at (\x,\y) {TX \n};}
+        \node[draw=ink,fill=white,rounded corners=0.6mm,minimum width=15mm,minimum height=5mm,font=\footnotesize] at ($(me)+(0,-0.42)$) {laptop};
+        \fill[blueA] ($(me)+(-0.5,0)$) circle (1mm) ($(me)+(0.5,0)$) circle (1mm);
+        \fill[orangeA] (me) circle (1mm);
+        \node[lbl,blueA,left] at ($(me)+(-0.58,0.02)$) {antenna 0};
+        \node[lbl,blueA,right] at ($(me)+(0.58,0.02)$) {antenna 1};
+        \node[lbl,orangeA] at ($(me)+(0,-0.95)$) {sync transmitter (middle)};
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{0.44\textwidth}
+      \begin{itemize}\setlength{\itemsep}{3.5mm}
+        \item \textbf{4 transmitters} at known places, each a steady tone near 869\,MHz
+        \item \textbf{2 RTL-SDR receivers}, antennas 14\,cm apart
+        \item \textbf{1 sync transmitter} between the antennas
+        \item \textbf{Output:} my position and the direction I face, live on a map
+      \end{itemize}
+    \end{column}
+  \end{columns}
+  \note{\textbf{About 40 seconds.}\par\medskip
+    I put four small transmitters at places I know. Each one sends a plain tone, all close
+    to 869 megahertz but at slightly different frequencies, so I can tell them apart.\par\medskip
+    On the laptop there are two receivers with antennas 14 centimetres apart, and a fifth
+    transmitter between them, called the sync. I will come back to why it is needed.\par\medskip
+    The result is my position and heading, live on a map.}
+\end{frame}
+
+% ---------------------------------------------------------------- 3
+\begin{frame}{A phase difference tells me the direction}
+  \begin{columns}[c]
+    \begin{column}{0.50\textwidth}
+      \begin{tikzpicture}[x=10mm,y=10mm]
+        \coordinate (A) at (0,0); \coordinate (B) at (4,0);
+        % wave direction: source 30 deg from straight ahead, towards antenna 0
+        \coordinate (dir) at (120:1);
+        \draw[soft,densely dashed] (2,0) -- (2,3.5) node[above,lbl] {straight ahead};
+        \draw[flow,blueA] ($(A)+(120:3.2)$) -- ($(A)+(120:0.15)$);
+        \draw[flow,blueA] ($(B)+(120:4)$) -- ($(B)+(120:0.15)$);
+        \draw[flow,blueA] ($(2,0)+(120:3.6)$) -- ($(2,0)+(120:0.15)$);
+        % wavefront through A, perpendicular to the direction of travel
+        \coordinate (P) at ($(B)+(120:2)$);
+        \draw[soft,thick] (A) -- (P);
+        \draw[orangeA,line width=1.1mm] (B) -- (P);
+        \node[lbl,orangeA,right=1mm] at ($(B)!0.55!(P)$) {extra path\\$d\,\sin\theta$};
+        \draw[ink] (2,1.35) arc[start angle=90,end angle=120,radius=1.35];
+        \node[lbl] at ($(2,0)+(105:1.62)$) {$\theta$};
+        \fill[blueA] (A) circle (1.4mm) (B) circle (1.4mm);
+        \node[lbl,below=1.5mm] at (A) {antenna 0}; \node[lbl,below=1.5mm] at (B) {antenna 1};
+        \draw[{Stealth[length=1.8mm]}-{Stealth[length=1.8mm]},soft] (0,-0.85) -- node[below,lbl] {$d=14$\,cm} (4,-0.85);
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{0.46\textwidth}
+      The signal reaches the far antenna a little later, so its phase differs:
+      \[ \Delta\varphi \;=\; 360^\circ\,\frac{d}{\lambda}\,\sin\theta \]
+      \soft{with a wavelength $\lambda = 34.5$\,cm.}
+
+      \vspace{5mm}
+      \textbf{Example:} $\Delta\varphi = 73^\circ$ gives $\theta = 30^\circ$.
+
+      \vspace{5mm}
+      \textbf{Catch:} $150^\circ$, behind me, gives the same phase. One transmitter is not enough.
+    \end{column}
+  \end{columns}
+  \note{\textbf{About 45 seconds.}\par\medskip
+    If a transmitter is off to one side, its wave travels a bit further to one of the
+    antennas. That extra distance is d times sine theta, and I measure it as a phase
+    difference.\par\medskip
+    For example, 73 degrees of phase means the transmitter is 30 degrees off to the side.\par\medskip
+    But a transmitter behind me at the mirrored angle gives exactly the same phase. That is
+    one reason I need several transmitters.}
+\end{frame}
+
+% ---------------------------------------------------------------- 4
+\begin{frame}{The sync transmitter makes two receivers act as one}
+  Each receiver has its own clock, so the raw phase difference is random.
+  The sync's true phase difference never changes, so it shows the clocks' error.
+
+  \vspace{6mm}
+  \begin{center}
+  \begin{tikzpicture}[node distance=7mm]
+    \node[box] (a) {\textbf{Raw samples}\\2 receivers,\\2 clocks};
+    \node[box,right=of a] (b) {\textbf{Align in time}\\match the sync's\\on/off pattern};
+    \node[box,right=of b] (c) {\textbf{Subtract phase}\\transmitter\\minus sync};
+    \node[box,right=of c] (d) {\textbf{Average}\\last 1.5--3\,s\\per transmitter};
+    \draw[flow] (a)--(b); \draw[flow] (b)--(c); \draw[flow] (c)--(d);
+  \end{tikzpicture}
+  \end{center}
+
+  \vspace{6mm}
+  \begin{columns}[T]
+    \begin{column}{0.46\textwidth}
+      \textbf{Timing must be very precise:}\\
+      one sample (0.5\,\textmu s) of error shifts a phase by up to $21^\circ$.
+    \end{column}
+    \begin{column}{0.46\textwidth}
+      \textbf{Result:}\\
+      phases steady to about $1^\circ$ while I stand still.
+    \end{column}
+  \end{columns}
+  \note{\textbf{About 45 seconds.} Good moment to show the signals live.\par\medskip
+    The two receivers are not connected, so each has its own clock and the raw phase
+    difference is meaningless.\par\medskip
+    The sync solves this. It sits at a fixed place between the antennas, so any change in its
+    phase difference must come from the clocks. I subtract it from every transmitter.\par\medskip
+    It also switches on and off in a known pattern, which lets me line up both recordings.
+    That has to be very exact: half a microsecond already costs up to 21 degrees.\par\medskip
+    In the end the phases are steady to about one degree.}
+\end{frame}
+
+% ---------------------------------------------------------------- 5
+\newcommand{\mapfig}[3]{%
+  \begin{tikzpicture}[x=8.2mm,y=8.2mm]
+    \useasboundingbox (0,0.7) rectangle (5,6.3);
+    \node[inner sep=0pt,anchor=south west] at (0,1.5) {\includegraphics[width=41mm,height=32.8mm]{#1}};
+    \draw[soft] (0,1.5) rectangle (5,5.5);
+    \foreach \x in {1,2,3,4} \node[tx,minimum size=1.8mm] at (\x,4) {};
+    \draw[orangeA,line width=0.6mm] (2,3.5) circle (1.7mm);
+    \node[font=\small\bfseries] at (2.5,5.95) {#2};
+    \node[lbl,color=soft] at (2.5,1.0) {#3};
+  \end{tikzpicture}}
+\begin{frame}{Every place in the room gets a score; the best one wins}
+  \centering
+  \mapfig{map-phases.png}{Phases only}{best spot 2.1\,m off}\hfill
+  \mapfig{map-power.png}{Power only}{best spot 0.6\,m off}\hfill
+  \mapfig{map-combined.png}{Everything combined}{result 0.15\,m off}
+
+  \vspace{2mm}
+  {\footnotesize\soft{Real recording. Darker blue = better match.\quad
+    \tikz[baseline=-0.6ex]{\draw[orangeA,line width=0.6mm] (0,0) circle (1.3mm);} where I really was\quad
+    \tikz[baseline=-0.6ex]{\node[tx,minimum size=1.8mm]{};} transmitters}}
+
+  \vspace{3mm}
+  \raggedright
+  For each 10\,cm grid point: which phases and powers \emph{should} I measure there?
+  Compare with the real ones, and prefer places near my last position.
+  \note{\textbf{About 50 seconds.}\par\medskip
+    To get a position, the program goes through every point in the room and asks: if I were
+    here, what phases and signal powers would I measure? The better the match, the higher the
+    score.\par\medskip
+    These maps are from a real recording. The orange ring is where I really was.\par\medskip
+    With phases alone, more than one area fits, and the best one is wrong. Power
+    alone gives a rough area. Together, and preferring places near my last position, only one
+    spot remains, 15 centimetres from the truth.}
+\end{frame}
+
+% ---------------------------------------------------------------- 6
+\begin{frame}{Within 16\,cm at two spots, 1.2\,m off at the third}
+  \begin{columns}[c]
+    \begin{column}{0.54\textwidth}
+      \begin{tikzpicture}[x=13mm,y=13mm]
+        \draw[rule,step=1] (0.4,2.2) grid (5.4,6.0);
+        \foreach \x/\n in {1/3,2/4,3/1,4/2}{\node[tx] at (\x,4) {}; \node[lbl,anchor=south west,xshift=0.6mm] at (\x,4) {TX \n};}
+        \draw[orangeA,thick] (2,3)--(2.11,2.47) (2,3.5)--(1.12,5.40) (3,3.5)--(5.09,5.80);
+        \draw[blueA,thick] (2,3)--(1.94,2.85) (2,3.5)--(2.13,3.43) (3,3.5)--(2.64,4.66);
+        \foreach \x/\y in {2.11/2.47,1.12/5.40,5.09/5.80} \fill[orangeA,draw=white] (\x-0.075,\y-0.075) rectangle +(0.15,0.15);
+        \foreach \x/\y in {1.94/2.85,2.13/3.43,2.64/4.66} \fill[blueA,draw=white] (\x,\y) circle (1.2mm);
+        \foreach \x/\y/\n/\p in {2/3/A/right,2/3.5/B/left,3/3.5/C/right}{
+          \draw[ink,line width=0.5mm] (\x,\y) circle (1.7mm); \node[font=\small\bfseries,\p=1.8mm] at (\x,\y) {\n};}
+        \draw[soft,|-|] (0.5,2.05) -- node[below,lbl] {1\,m} (1.5,2.05);
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{0.42\textwidth}
+      \small
+      \begin{tabular}{@{}lrr@{}}
+        \toprule
+        Error & \tikz\fill[blueA] (0,0) circle (1mm); Phases & \tikz\fill[orangeA] (0,0) rectangle (0.18,0.18); Angles\\
+        at spot & + power & only\\
+        \midrule
+        A\,* & 0.16\,m & 0.54\,m\\
+        B & 0.15\,m & 2.10\,m\\
+        C & 1.21\,m & 3.10\,m\\
+        \bottomrule
+      \end{tabular}
+
+      \vspace{1mm}
+      {\footnotesize\soft{* calibrated at this spot}}
+
+      \vspace{3mm}
+      \textbf{Why C fails:} the transmitters are in one line, so a place behind the line looks
+      almost the same as its mirror image in front.
+
+      \vspace{3mm}
+      \soft{Black rings: where I really was. I always faced north.}
+    \end{column}
+  \end{columns}
+  \note{\textbf{About 50 seconds.}\par\medskip
+    I tested three spots, always facing north. Blue is my final method, orange is classic
+    triangulation from the angles only.\par\medskip
+    At A and B the error is about 15 centimetres. A is the calibration spot, so B is the
+    fairer test.\par\medskip
+    At C it is 1.2 metres off, and it ends up on the other side of the transmitters. They
+    stood in one straight line, so both sides look almost the same. If I tell the program
+    which side I am on, the error drops to about 30 centimetres.\par\medskip
+    Angles alone are much worse, because one wrong angle ruins the result.}
+\end{frame}
+
+% ---------------------------------------------------------------- 7
+\begin{frame}{The limit is reflections, not measurement noise}
+  \vspace{4mm}
+  \begin{columns}[T]
+    \begin{column}{0.47\textwidth}
+      \textbf{What I see}
+      \begin{itemize}\setlength{\itemsep}{2.5mm}
+        \item Phases are steady to about $1^\circ$, but up to $110^\circ$ away from the simple geometry
+        \item My estimated position changes when my body moves around
+        \item A large radiator stood behind two transmitters
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.47\textwidth}
+      \textbf{What I would try next}
+      \begin{itemize}\setlength{\itemsep}{2.5mm}
+        \item Transmitters around the room, not in one line
+        \item A third antenna, to tell front from back
+        \item More test spots, away from large metal objects
+      \end{itemize}
+    \end{column}
+  \end{columns}
+
+  \vspace{8mm}
+  \centering
+  \begin{tikzpicture}
+    \node[box,inner sep=3.2mm,font=\normalsize,text width=0.86\textwidth] {Two cheap receivers can measure
+      direction to a degree or so of phase. Indoors, the walls, the furniture and I decide how
+      accurate the position is.};
+  \end{tikzpicture}
+  \note{\textbf{About 35 seconds.}\par\medskip
+    The measurement itself is good: one degree of noise. But the phases can be a hundred
+    degrees away from what the geometry says, and they stay there. That points to reflections,
+    from walls, furniture, probably a radiator, and from me: the position moves when I walk
+    around the laptop.\par\medskip
+    Next I would spread the transmitters around the room and add a third antenna.\par\medskip
+    Thank you. The equations are in the appendix if you have questions.}
+\end{frame}
+
+% ================================================================= appendix
+\appendix
+\newcounter{main}\setcounter{main}{\value{framenumber}}
+\setbeamertemplate{footline}{\hfill\color{soft}\footnotesize Appendix\hspace{9mm}\vspace{4mm}}
+\setbeamerfont{frametitle}{size=\large,series=\bfseries}
+
+\begin{frame}{A1\quad Signal model}
+  \small
+  Transmitter $k$ (frequency $f_k$, phase $\psi_k$) is at distance $r_{X,k}$ from antenna $X\in\{0,1\}$.
+  Receiver $X$ has oscillator phase $\theta_X(t)$. The phase it measures is
+  \[ \varphi_{X,k}(t) = \psi_k(t) - \frac{2\pi f_k}{c_0}\, r_{X,k} - \theta_X(t). \]
+  In the difference between the receivers, the unknown $\psi_k$ cancels:
+  \[ \Delta\varphi_k = \varphi_{0,k}-\varphi_{1,k}
+     = \underbrace{\frac{2\pi f_k}{c_0}\,(r_{1,k}-r_{0,k})}_{\text{geometry}}
+     \;-\; \underbrace{(\theta_0-\theta_1)}_{\text{same for every transmitter}} \]
+  The sync $s$ has a fixed geometry, so subtracting $\Delta\varphi_s$ removes the oscillators
+  and leaves only a constant $c$:
+  \[ \Delta\varphi_k - \Delta\varphi_s = \frac{2\pi f_k}{c_0}\,(r_{1,k}-r_{0,k}) + c \]
+  Far from the transmitter, $r_{1,k}-r_{0,k}\approx d\sin\theta_k$, with $\theta_k$ measured
+  towards antenna 0.
+\end{frame}
+
+\begin{frame}{A2\quad Timing correction}
+  \small
+  If receiver 1 is $D$ samples late (sample rate $f_{\mathrm s}=2.048$\,MS/s), a tone $f_k-f_s$ away
+  from the sync gets an extra phase. The correction is
+  \[ \widehat{\Delta\varphi}_k = \Delta\varphi_k-\Delta\varphi_s+2\pi\,(f_k-f_s)\,\frac{D}{f_{\mathrm s}} ,
+     \qquad \frac{360^\circ\cdot 120\,\text{kHz}}{2.048\,\text{MHz}} \approx 21^\circ\text{ per sample.}\]
+  \begin{enumerate}\setlength{\itemsep}{1.5mm}
+    \item \textbf{Whole samples:} cross-correlate the on/off envelopes of the sync,
+      $\displaystyle D_0=\arg\max_m \sum_n e_0[n+m]\,e_1[n]$. The pattern (513 bits at 10\,kbit/s)
+      repeats every 51.3\,ms, so start times known to $\pm25$\,ms are enough.
+    \item \textbf{Fractions of a sample:} in the cross-spectrum of the sync's sidebands the phase is a
+      straight line, $\arg\big(S_0(f)\,S_1^*(f)\big)=\varphi_0-2\pi f D/f_{\mathrm s}$. A weighted
+      least-squares fit of the slope gives $D$.
+    \item \textbf{Tracking:} each receiver uses one crystal for tuning and sampling. The sync's frequency
+      difference $\delta f$ between them therefore predicts the drift:
+      $D$ grows by $\delta f/f_{\text{c}}$ per sample ($f_{\text{c}}$: tuned frequency).
+  \end{enumerate}
+\end{frame}
+
+\begin{frame}{A3\quad Averaging and confidence}
+  \small
+  Phases wrap at $\pm180^\circ$, so they are averaged as unit vectors (a wrapped Gaussian).
+  With measurements $\varphi_i\pm\sigma_i$ from the last few seconds:
+  \[ z=\frac1N\sum_{i=1}^{N} e^{\,j\varphi_i-\sigma_i^2/2},\qquad
+     \bar\varphi=\arg z,\qquad \bar\sigma=\sqrt{-2\ln|z|} \]
+  A small spread only shows that a phase is \emph{steady}. A reflected signal can be steady and wrong.
+  The confidence therefore also uses the residual $\rho_k$, the difference between the measured phase
+  and the phase expected at the calculated position:
+  \[ \text{confidence}_k=\exp\!\left(-\frac{\rho_k^2+\bar\sigma_k^2}{2\,(25^\circ)^2}\right) \]
+\end{frame}
+
+\begin{frame}{A4\quad Calibration}
+  \small
+  I stand at a known place $\mathbf p$ facing north for 6\,s. With $\mathbf a_0,\mathbf a_1$ the antenna
+  positions and $\mathbf s_k$ the transmitters, the expected phases are
+  \[ g_k(\beta)=\frac{2\pi f_k}{c_0}\big(\lVert\mathbf s_k-\mathbf a_1(\beta)\rVert-\lVert\mathbf s_k-\mathbf a_0(\beta)\rVert\big),\]
+  where $\beta$ is the mounting angle of the antenna pair. For each $\beta$ the best constant is
+  \[ \hat c(\beta)=\arg\sum_k w_k\,e^{\,j(\widehat{\Delta\varphi}_k-g_k(\beta))},\qquad w_k=1/\sigma_k^2 .\]
+  The program keeps the $\beta\in[-25^\circ,25^\circ]$ and the antenna order (left/right) with the smallest
+  \[ \sum_k w_k\Big(1-\cos\big(\widehat{\Delta\varphi}_k-g_k(\beta)-\hat c(\beta)\big)\Big).\]
+  It also stores each transmitter's power $P_k^{\text{ref}}$ and distance $r_k^{\text{ref}}$ for the power model.
+
+  \vspace{2mm}
+  \soft{In these tests $\beta$ ended at its limit ($-25^\circ$), with residuals up to $32^\circ$.}
+\end{frame}
+
+\begin{frame}{A5\quad Position score}
+  \small
+  For every position $\mathbf p$ (10\,cm grid) and heading $h$ (7.5$^\circ$ steps, or fixed), the score is
+  \begin{align*}
+    \ln L(\mathbf p,h) ={}& \sum_k \ln\!\Big[0.95\,e^{(\cos\delta_k-1)/\sigma_k^2}+0.05\Big]
+        &&\text{phases}\\
+      &+\sum_k \ln\!\Big[0.95\,e^{-(P_k-\hat P_k(\mathbf p))^2/2\sigma_P^2}+0.05\Big]
+        &&\text{power}\\
+      &+\ln\!\Big[e^{-\lVert\mathbf p-\mathbf p_{\text{last}}\rVert^2/2(1\,\text{m})^2}+0.02\Big]
+        &&\text{last position}
+  \end{align*}
+  \begin{itemize}
+    \item $\delta_k$: measured minus expected phase; $\sigma_k^2=(25^\circ)^2+\bar\sigma_k^2$, in radians
+    \item $\hat P_k(\mathbf p)=P_k^{\text{ref}}-20\log_{10}\big(r_k(\mathbf p)/r_k^{\text{ref}}\big)$\,dB, free-space loss; $\sigma_P=6$\,dB here
+    \item The constants 0.05 and 0.02 limit how much one bad measurement can cost
+  \end{itemize}
+  The result is the $L$-weighted mean position within 0.6\,m of the best point.
+\end{frame}
+
+\begin{frame}{A6\quad Angles-only method (triangulation)}
+  \small
+  Each angle $\theta_k$ puts me on a line through $\mathbf s_k$ with bearing $h+\theta_k$ and unit normal
+  $\mathbf n_k$. For a given heading $h$, the point closest to all lines is a linear problem:
+  \[ \hat{\mathbf p}(h)=\Big(\sum_k w_k\,\mathbf n_k\mathbf n_k^{\mathsf T}\Big)^{-1}\sum_k w_k\,\mathbf n_k\mathbf n_k^{\mathsf T}\mathbf s_k ,
+     \qquad w_k=\frac{1}{(r_k\,\sigma_{\theta,k})^2} \]
+  \begin{itemize}\setlength{\itemsep}{1.5mm}
+    \item Tried for every heading (1$^\circ$ steps, or fixed) and all $2^4$ front/back choices
+    \item Also tried with one transmitter left out, so that one bad angle can be ignored
+    \item The solution whose lines meet best, with every transmitter on the correct side, wins
+    \item Angle error: $\sigma_\theta=\sigma_\varphi\big/\big(\tfrac{2\pi d}{\lambda}\cos\theta\big)$, so angles near $\pm90^\circ$ are poor
+  \end{itemize}
+
+  \vspace{2mm}
+  With exact simulated angles, 4 transmitters and unknown heading, 99\,\% of 150 positions were found within 30\,cm.
+  With real, reflected signals it is clearly worse than the score method.
+\end{frame}
+
+\begin{frame}{A7\quad Test details}
+  \small
+  \begin{columns}[T]
+    \begin{column}{0.47\textwidth}
+      \textbf{Radio setup}\\[1.5mm]
+      \begin{tabular}{@{}lll@{}}
+        \toprule
+        & Frequency & Hardware\\
+        \midrule
+        Sync & 869.850\,MHz & ADALM-Pluto\\
+        TX 1 & 869.730\,MHz & CC1101\\
+        TX 2 & 869.780\,MHz & CC1101\\
+        TX 3 & 869.920\,MHz & CC1101\\
+        TX 4 & 869.970\,MHz & CC1101\\
+        \bottomrule
+      \end{tabular}
+
+      \vspace{2mm}
+      \soft{Transmitters 1\,m apart in one line. CC1101 modules driven by ESP32 / Arduino boards.}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \textbf{Measured minus expected phase}\\[1.5mm]
+      \begin{tabular}{@{}lrrrr@{}}
+        \toprule
+        Spot & TX 1 & TX 2 & TX 3 & TX 4\\
+        \midrule
+        A & $-35^\circ$ & $19^\circ$ & $-23^\circ$ & $7^\circ$\\
+        B & $-110^\circ$ & $52^\circ$ & $-18^\circ$ & $42^\circ$\\
+        C & $57^\circ$ & $-92^\circ$ & $40^\circ$ & $55^\circ$\\
+        \bottomrule
+      \end{tabular}
+
+      \vspace{3mm}
+      \soft{One 6\,s recording per spot, heading fixed to north, median error. Spread of each phase over 6\,s: $1^\circ$ or less.}
+
+      \vspace{2mm}
+      Limiting the map to my side of the transmitters changes the errors to 0.15, 0.11 and 0.33\,m.
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\end{document}
